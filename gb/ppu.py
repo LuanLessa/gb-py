@@ -120,6 +120,30 @@ def linha_traduzida(chave, paleta):
     return linha
 
 
+# AS LINHAS DE TILE JÁ DESMONTADAS
+# ---------------------------------
+#
+# A VRAM guarda 384 tiles de 8 linhas cada, e cada linha são 2 bytes que só
+# viram 8 índices de cor depois de "desmontados" (ver `fifo._desmontar`). O
+# fundo de uma linha da tela precisa de 21 dessas linhas de tile, e desmontá-las
+# uma a uma, num laço em Python, era o trecho mais caro do quadro depois da CPU.
+#
+# Só que os tiles mudam pouco: um jogo escreve na VRAM algumas dezenas de bytes
+# por quadro e lê milhares. Então cada uma das 3072 linhas de tile fica guardada
+# já desmontada, numa lista, e a linha da tela vira uma colagem: pegar os 32
+# índices do mapa, achar a linha de tile de cada um e juntar tudo — operações
+# que, encadeadas com `map` e `bytes.join`, rodam inteiras em C.
+#
+# A lista é posição `tile * 8 + linha`. Os índices do mapa viram posições por
+# uma das tabelas abaixo, uma para cada linha do tile e cada esquema de
+# endereçamento. No esquema 0x8000 o índice é o próprio tile; no 0x8800 ele tem
+# sinal e conta a partir do tile 256, então 0-127 são os tiles 256-383 e
+# 128-255 são os tiles 128-255.
+_POSICAO_8000 = tuple([n * 8 + y for n in range(256)] for y in range(8))
+_POSICAO_8800 = tuple([(n + 256 if n < 128 else n) * 8 + y for n in range(256)]
+                      for y in range(8))
+
+
 # Em que dot a busca de sprites está em cada fileira da OAM, para o bug de
 # corrupção. A busca lê uma entrada a cada 2 dots, começando 4 dots antes do
 # início da linha; uma fileira são 2 entradas. Calibrado contra as ROMs
@@ -315,6 +339,11 @@ class PPU:
         # e a cor 0 depois da paleta pode ser qualquer tom.
         self._cor_bg_linha = bytearray(LARGURA)
 
+        # As 3072 linhas de tile desmontadas, e a cópia da área de tiles da VRAM
+        # que elas refletem. Ver `_linhas_de_tile`.
+        self._linhas_tile = [bytes(8)] * 3072
+        self._tiles_vistos = bytes(0x1800)
+
     # ==================================================================
     # Passagem do tempo
     # ==================================================================
@@ -327,8 +356,8 @@ class PPU:
         pesada — trocar de modo, avaliar interrupções, desenhar — só acontece
         quando o dot alcança o evento previsto.
 
-        Este método tem uma cópia inline dentro de `Machine.tick4`, pelo motivo
-        explicado lá.
+        Este método tem uma cópia inline dentro de `Machine._passo_completo`,
+        pelo motivo explicado lá.
         """
         self.dot += 4
         if self.dot >= self.proximo_evento:
@@ -904,13 +933,96 @@ class PPU:
         if lcdc & 0x02 and sprites:
             self._desenhar_sprites(base, sprites)
 
+    def _linhas_de_tile(self):
+        """
+        As linhas de tile desmontadas, em dia com a VRAM.
+
+        Para saber se algo mudou, a área de tiles inteira (6 KB) é comparada com
+        a cópia da última vez. Parece muito, mas é uma cópia e um `memcmp` em C,
+        menos de meio microssegundo — e não depende de ninguém avisar: vale
+        para as escritas da CPU, para a ROM de boot e para os testes que mexem
+        na VRAM diretamente.
+
+        Quando muda, só os tiles diferentes são desmontados de novo, procurados
+        em blocos de 256 bytes para não comparar tile a tile à toa.
+        """
+        atual = bytes(memoryview(self.vram)[:0x1800])
+        visto = self._tiles_vistos
+        if atual != visto:
+            linhas = self._linhas_tile
+            for bloco in range(0, 0x1800, 256):
+                if atual[bloco:bloco + 256] == visto[bloco:bloco + 256]:
+                    continue
+                for t in range(bloco, bloco + 256, 16):
+                    if atual[t:t + 16] == visto[t:t + 16]:
+                        continue
+                    pos = t >> 1                 # (t // 16) * 8
+                    for y in range(8):
+                        e = t + 2 * y
+                        linhas[pos + y] = TILE[(atual[e + 1] << 8) | atual[e]]
+            self._tiles_vistos = atual
+        return self._linhas_tile
+
     def _desenhar_fundo(self, base, janela):
         """
         O fundo e a janela desta linha.
 
-        O trecho é o mais quente do emulador depois do `tick4`, e por isso está
-        escrito com as variáveis puxadas para locais e sem chamadas de função no
-        caminho comum.
+        Uma linha do fundo é uma fileira do mapa: 32 tiles lado a lado, 256
+        pixels, dos quais a tela mostra 160 a partir do SCX — dando a volta no
+        fim, porque o mapa é um cilindro. A fileira inteira é montada por
+        colagem (ver `_linhas_de_tile`) e recortada, e a paleta é aplicada nos
+        160 pixels de uma vez com `bytes.translate`.
+
+        O resultado é o mesmo do desenho tile a tile, que continua logo abaixo
+        para os casos fora do comum (a janela começando fora da tela).
+        """
+        wx_inicio = self.wx - 7
+        fim_bg = wx_inicio if janela else LARGURA
+        if not 0 <= fim_bg <= LARGURA:
+            self._desenhar_fundo_por_tile(base, janela)
+            return
+
+        vram = self.vram
+        linhas = self._linhas_de_tile()
+        pega = linhas.__getitem__
+        lcdc = self.lcdc
+        modo_8000 = (lcdc & 0x10) != 0
+        traducao = TRADUCAO[self.bgp]
+        fb = self.framebuffer
+        cores_bg = self._cor_bg_linha
+
+        if fim_bg:
+            y = (self.ly + self.scy) & 0xFF
+            mapa = (0x1C00 if lcdc & 0x08 else 0x1800) + ((y >> 3) << 5)
+            posicao = (_POSICAO_8000 if modo_8000 else _POSICAO_8800)[y & 7]
+            fileira = b"".join(map(pega, map(posicao.__getitem__,
+                                             vram[mapa:mapa + 32])))
+            x = self.scx
+            if x + fim_bg <= 256:
+                trecho = fileira[x:x + fim_bg]
+            else:
+                trecho = fileira[x:] + fileira[:x + fim_bg - 256]
+            cores_bg[:fim_bg] = trecho
+            fb[base:base + fim_bg] = trecho.translate(traducao)
+
+        if not janela or fim_bg == LARGURA:
+            return
+        # A janela não usa SCX nem SCY: ela sempre começa do seu próprio canto
+        # superior esquerdo, e por isso tem contador de linha próprio.
+        y = self.wly
+        mapa = (0x1C00 if lcdc & 0x40 else 0x1800) + ((y >> 3) << 5)
+        posicao = (_POSICAO_8000 if modo_8000 else _POSICAO_8800)[y & 7]
+        largura = LARGURA - fim_bg
+        trecho = b"".join(map(pega, map(posicao.__getitem__,
+                                        vram[mapa:mapa + ((largura + 7) >> 3)])))
+        trecho = trecho[:largura]
+        cores_bg[fim_bg:] = trecho
+        fb[base + fim_bg:base + LARGURA] = trecho.translate(traducao)
+
+    def _desenhar_fundo_por_tile(self, base, janela):
+        """
+        O fundo e a janela desta linha, tile a tile. O caminho de reserva de
+        `_desenhar_fundo`.
         """
         vram = self.vram
         fb = self.framebuffer
@@ -1148,6 +1260,7 @@ class PPU:
 
     def _fileira_varrida(self):
         """Qual das 20 fileiras a PPU está lendo neste instante, ou None."""
+        self.bus.sincronizar()
         if not self.ligado or self.modo_int != 2 or self.linha0_ao_ligar:
             return None
         t = self.dot if self.dot < 400 else self.dot - DOTS_POR_LINHA

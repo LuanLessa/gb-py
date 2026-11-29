@@ -95,9 +95,9 @@ class Timer:
         """
         Avança 1 M-cycle (4 T-cycles).
 
-        O caminho comum deste método está copiado dentro de `Machine.tick4`, por
-        velocidade; aqui fica a versão completa, que trata também a recarga
-        pendente. O motivo da duplicação está explicado em `machine.py`.
+        O caminho comum deste método está copiado dentro de
+        `Machine._passo_completo`, por velocidade; aqui fica a versão completa,
+        que trata também a recarga pendente. O motivo da duplicação está explicado em `machine.py`.
         """
         # Resolve a recarga que ficou pendente do M-cycle anterior. Só AGORA o
         # TMA entra no TIMA e a interrupção é solicitada — um M-cycle depois do

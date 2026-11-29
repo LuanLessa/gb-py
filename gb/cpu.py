@@ -119,6 +119,15 @@ class CPU:
         # Um defeito do chip original, reproduzido de propósito. Ver `fetch8`.
         self.halt_bug = False
 
+        # O último salto para trás, para reconhecer laços de espera. Ver
+        # `laco_para_tras`.
+        self._laco_alvo = -1
+        self._laco_estado = None
+        self._laco_ciclos = 0
+        # Os laços de atraso já examinados, por endereço e banco. Ver
+        # `_laco_de_atraso`.
+        self._atrasos = {}
+
         # As tabelas que traduzem byte em função. O import fica aqui dentro, e
         # não no topo do arquivo, porque `gb.opcodes` importa `gb.cpu`: fazer os
         # dois no topo criaria um ciclo de importação que o Python recusa.
@@ -279,6 +288,147 @@ class CPU:
         low = self.fetch8()
         high = self.fetch8()
         return (high << 8) | low
+
+    # ------------------------------------------------------------------
+    # Laços de espera
+    # ------------------------------------------------------------------
+    def laco_para_tras(self, alvo):
+        """
+        Chamado depois de um salto para trás. Reconhece um laço de espera.
+
+        Muitos jogos esperam o V-Blank num laço de três instruções:
+
+            espera: ldh a,($85)    ; a flag que a interrupção liga
+                    and a
+                    jr z, espera
+
+        Cada volta é idêntica à anterior até que a interrupção chegue e mude a
+        flag. A CPU passa a maior parte do quadro aqui — 82% das instruções do
+        Tetris —, e emular cada volta é trabalho jogado fora.
+
+        O reconhecimento é exato, e não um palpite. Se o salto volta ao mesmo
+        lugar com os registradores IGUAIS aos da volta anterior, e se nessa
+        volta a CPU não escreveu nada nem leu nada que mude sozinho
+        (registradores de hardware, VRAM, OAM, RAM do cartucho), então a próxima
+        volta vai ler os mesmos valores e chegar aqui do mesmo jeito. Só uma
+        interrupção quebra o ciclo — e `Machine.pular_laco` sabe até quando
+        nenhuma pode chegar.
+        """
+        bus = self.bus
+        estado = (bytes(self.reg_buffer), self.ime, self.ime_pending)
+        if alvo == self._laco_alvo and not bus.sujo:
+            periodo = bus.cycles - self._laco_ciclos
+            if estado == self._laco_estado:
+                if periodo > 0:
+                    bus.pular_laco(periodo)
+            elif not self.ime_pending and alvo < 0x8000:
+                if self._laco_de_atraso(alvo, periodo):
+                    estado = (bytes(self.reg_buffer), self.ime,
+                              self.ime_pending)
+        self._laco_alvo = alvo
+        self._laco_estado = estado
+        self._laco_ciclos = bus.cycles
+        bus.sujo = False
+        bus.ly_lido = -1
+
+    # Os laços de atraso reconhecidos: o trio que fecha o laço, e o par de
+    # registradores que ele conta. `ld a,b / or c` e `ld a,c / or b` dão o
+    # mesmo resultado.
+    _CONTADORES = {
+        (0x0B, 0x78, 0xB1): BC, (0x0B, 0x79, 0xB0): BC,   # dec bc
+        (0x1B, 0x7A, 0xB3): DE, (0x1B, 0x7B, 0xB2): DE,   # dec de
+        (0x2B, 0x7C, 0xB5): HL, (0x2B, 0x7D, 0xB4): HL,   # dec hl
+    }
+
+    def _laco_de_atraso(self, alvo, periodo):
+        """
+        Pula voltas de um laço de atraso contado. Devolve se pulou.
+
+        O outro jeito clássico de esperar no Game Boy é gastar tempo contando:
+
+            atraso: nop               ; zero ou mais
+                    dec bc
+                    ld a,b
+                    or c
+                    jr nz, atraso
+
+        Os registradores mudam a cada volta, então `laco_para_tras` não o
+        reconhece como espera. Mas a volta não toca a memória, e o efeito de
+        `k` voltas se escreve numa linha: BC diminui `k`, A vira B|C e as flags
+        ficam zeradas (o OR deu diferente de zero, senão o laço teria
+        acabado). O tempo é `k` vezes o de uma volta. Pokémon passa quadros
+        inteiros da abertura num laço desses, a 12 mil instruções por quadro.
+
+        As mesmas garantias do outro salto valem aqui. A volta anterior não
+        escreveu nem leu nada volátil (`sujo`), o laço não sai antes do fim da
+        contagem, e o `horizonte` limita o pulo ao instante em que uma
+        interrupção poderia chegar. A última volta fica sempre de fora, para a
+        CPU sair do laço por conta própria. E se o contador passar por
+        FE00-FEFF, o `dec` dispararia o bug da OAM: aí nada é pulado.
+        """
+        bus = self.bus
+        mbc = bus.mbc
+        chave = (alvo, mbc.off0 if alvo < 0x4000 else mbc.off1)
+        laco = self._atrasos.get(chave, False)
+        if laco is False:
+            laco = self._atrasos[chave] = self._reconhecer_atraso(alvo)
+        if laco is None:
+            return False
+        par, ciclos = laco
+        if periodo != ciclos:
+            return False
+        valor = self.reg16[par]
+        k = valor - 1
+        if k <= 0 or (valor >= 0xFE00 and valor - k <= 0xFEFF):
+            return False
+        # Nenhuma instrução do laço mexe no IME: se ele está desligado agora,
+        # fica desligado até o fim, e nenhuma interrupção pode interromper.
+        voltas = (bus.horizonte(sem_interrupcoes=not self.ime) - 4) // periodo
+        if voltas < k:
+            k = voltas
+        if k <= 0:
+            return False
+        bus.avancar(k * periodo)
+        novo = valor - k
+        self.reg16[par] = novo
+        self.reg8[A] = (novo >> 8) | (novo & 0xFF)
+        self.reg8[F] = 0
+        return True
+
+    def _reconhecer_atraso(self, alvo):
+        """
+        Confere se o código em `alvo` é um laço de atraso contado.
+
+        Devolve (par de registradores, T-cycles por volta), ou None. Lê a ROM
+        direto, como a busca de instrução, para não passar pelo barramento.
+        """
+        bus = self.bus
+        mbc = bus.mbc
+        desloc = mbc.off0 if alvo < 0x4000 else mbc.off1
+        rom = bus.rom
+
+        def byte(endereco):
+            i = endereco + desloc
+            return rom[i] if i < bus.rom_len else 0xFF
+
+        pos = alvo
+        nops = 0
+        while byte(pos) == 0x00 and nops < 16:
+            pos += 1
+            nops += 1
+        fim = pos + 4                      # o byte do deslocamento do JR
+        if (fim >> 14) != (alvo >> 14):
+            return None
+        par = self._CONTADORES.get((byte(pos), byte(pos + 1), byte(pos + 2)))
+        if par is None or byte(pos + 3) != 0x20:      # jr nz
+            return None
+        salto = byte(fim)
+        if salto > 127:
+            salto -= 256
+        if fim + 1 + salto != alvo:
+            return None
+        # nop 4, dec rr 8, ld 4, or 4, jr tomado 12
+        return par, 4 * nops + 28
 
     # ------------------------------------------------------------------
     # A pilha

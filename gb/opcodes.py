@@ -1226,7 +1226,9 @@ def STOP(cpu):
     cpu.reg16[PC] = (cpu.reg16[PC] + 1) & 0xFFFF
     cpu.stopped = True
     # Zerar o DIV pode incrementar o TIMA de tabela. Ver timer.py.
+    cpu.bus.sincronizar()
     cpu.bus.timer.escrever_div()
+    cpu.bus._reprogramar()
 
 
 def DAA(cpu):
@@ -1383,6 +1385,8 @@ def JR_cc_e8(condition, cpu):
             offset -= 256
         cpu.reg16[PC] = (cpu.reg16[PC] + offset) & 0xFFFF
         cpu.bus.tick4()      # ciclo interno do cálculo do endereço (12T vs 8T)
+        if offset < 0:
+            cpu.laco_para_tras(cpu.reg16[PC])
 
 # ======================================================================
 #  SUB-ROTINAS — chamar e voltar

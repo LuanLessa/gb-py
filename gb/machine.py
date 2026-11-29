@@ -20,6 +20,13 @@ do quadro: quando uma instrução lê três bytes da memória, o mundo avança t
 vezes durante essa instrução, e a PPU pode muito bem mudar de estado entre a
 primeira e a segunda leitura — como no hardware.
 
+Avançar de 4 em 4, porém, não obriga a CALCULAR de 4 em 4. Quase sempre nenhum
+periférico tem nada a fazer naquele M-cycle além de contar, e o momento em que
+algum vai ter é previsível. Então eles ficam parados, com o tempo anotado, e só
+são trazidos para o presente quando alguém olha para eles ou quando esse
+momento chega (ver `tick4`). O resultado é o mesmo, conferido quadro a quadro
+contra a versão que fazia tudo a cada M-cycle; o custo, uma fração.
+
 
 O MAPA DE MEMÓRIA
 -----------------
@@ -56,6 +63,18 @@ rotininha copiada para a HRAM só para esperar o DMA terminar.
 from .cpu import CPU
 from .timer import Timer
 from .ppu import PPU
+from .ppu import (SEM_EVENTO as _SEM_EVENTO, E_MODO3, E_PIXELS, E_HBLANK,
+                  E_HBLANK_L0_A, E_HBLANK_L0_B, E_IRQ_OAM, E_LY, DOT_DO_EVENTO)
+
+# Os eventos de uma linha visível que vêm ANTES de o LY mudar. Enquanto o
+# próximo evento for um destes, o LY ainda é o da linha atual.
+_EVENTOS_ANTES_DO_LY = frozenset((E_MODO3, E_PIXELS, E_HBLANK, E_HBLANK_L0_A,
+                                  E_HBLANK_L0_B, E_IRQ_OAM))
+
+# Os mesmos, mais o próprio E_LY ainda por vir: com um destes pela frente, o LY
+# não muda antes do dot do E_LY desta linha.
+_LY_AINDA_NAO_MUDOU = _EVENTOS_ANTES_DO_LY | {E_LY}
+_DOT_DO_LY = DOT_DO_EVENTO[E_LY]
 from .dma import DMA
 from .apu import APU
 from .serial import Serial
@@ -108,12 +127,90 @@ class Machine:
 
         self._boot_rom_ativa = False
 
+        # Fica verdadeiro quando a CPU escreve em qualquer lugar, ou lê algo
+        # que muda sozinho com o tempo (registradores, VRAM, OAM, RAM do
+        # cartucho). Quem detecta laços de espera o zera e confere depois. Ver
+        # `CPU.laco_para_tras`.
+        self.sujo = True
+
+        # O valor do LY lido desde a última vez que `sujo` foi zerado, ou -1.
+        # O LY é a exceção entre os registradores: ele muda sozinho, mas só em
+        # instantes conhecidos, então ler o LY não suja. Ver `_ly_parado`.
+        self.ly_lido = -1
+
+        # Até onde `rodar_frame` deixa o tempo andar. Fora dele, sem limite.
+        self.limite_ciclos = 1 << 62
+
+        # O relógio preguiçoso (ver `tick4`). `sinc` é o instante até onde os
+        # periféricos já foram avançados; `prox`, o primeiro M-cycle em que
+        # algum deles precisa de atenção de verdade.
+        self.sinc = 0
+        self.prox = 0
+
     # ==================================================================
     # Distribuição do tempo
     # ==================================================================
     def tick4(self):
         """
-        Avança o console inteiro em exatamente 1 M-cycle.
+        Avança o console inteiro em exatamente 1 M-cycle — de forma preguiçosa.
+
+        Este é o método mais chamado do emulador: todo acesso da CPU à memória
+        passa por ele, quase um milhão de vezes por segundo emulado. E, na
+        imensa maioria dessas vezes, nenhum periférico faz nada de interessante:
+        o contador do timer soma 4, o dot da PPU soma 4, o som acumula tempo.
+
+        Então ele não faz nem isso. Só anda o relógio e compara com `prox`, o
+        primeiro instante em que algum periférico vai precisar de atenção — um
+        evento de vídeo, o estouro do TIMA, a batida do frame sequencer. Esse
+        instante é calculado com antecedência por `_livre`, a mesma conta que o
+        avanço em bloco usa.
+
+        Os periféricos ficam "atrasados", parados em `sinc`, e só são trazidos
+        para o presente (`sincronizar`) quando alguém vai olhar para eles: a CPU
+        lendo ou escrevendo um registrador, a VRAM ou a OAM. Como até `prox`
+        nada acontece que não seja contar, adiantá-los de uma vez dá o MESMO
+        estado que adiantá-los de 4 em 4 — o avanço em bloco garante isso, e o
+        estado inteiro do console é conferido quadro a quadro contra a versão
+        que andava M-cycle por M-cycle.
+        """
+        c = self.cycles + 4
+        self.cycles = c
+        if c >= self.prox:
+            self._tick_lento()
+
+    def _tick_lento(self):
+        """O M-cycle em que algum periférico precisa do passo completo."""
+        c = self.cycles
+        atraso = c - 4 - self.sinc
+        if atraso:
+            self._avancar_livre(atraso)
+        self._passo_completo()
+        self.sinc = c
+        self.prox = c + self._livre(1 << 30) + 4
+
+    def sincronizar(self):
+        """
+        Traz os periféricos para o instante atual da CPU.
+
+        Obrigatório antes de qualquer coisa que leia ou altere o estado deles.
+        Não muda `prox`: o adiantamento é exatamente o previsto.
+        """
+        atraso = self.cycles - self.sinc
+        if atraso:
+            self._avancar_livre(atraso)
+            self.sinc = self.cycles
+
+    def _reprogramar(self):
+        """
+        Recalcula `prox` depois de algo que pode ter adiantado o próximo
+        evento — uma escrita num registrador que liga o timer, muda a STAT,
+        dispara o DMA. Só vale com os periféricos sincronizados.
+        """
+        self.prox = self.sinc + self._livre(1 << 30) + 4
+
+    def _passo_completo(self):
+        """
+        O M-cycle completo de todos os periféricos, o antigo corpo do `tick4`.
 
         Este é o método mais chamado do emulador — mais de um milhão de vezes
         por segundo emulado. É o único lugar do projeto onde a legibilidade
@@ -134,8 +231,6 @@ class Machine:
         Cada bloco abaixo tem, portanto, um gêmeo documentado no seu arquivo. O
         lugar de entender o timer é `timer.py`; aqui está só o atalho.
         """
-        self.cycles += 4
-
         # --- Timer ---
         # Caminho comum: o contador anda e o detector de borda é reavaliado.
         # Caminho raro: um estouro do TIMA está em curso, e aí a lógica
@@ -183,15 +278,269 @@ class Machine:
             a._div_bit_anterior = bit
             a._pendente += 4
             if a.audio_ativo:
-                a._acum_amostra += 4
-                if a._acum_amostra >= a.T_POR_AMOSTRA:
-                    a._acum_amostra -= a.T_POR_AMOSTRA
-                    a.sincronizar()
-                    a.amostrar()
+                # As amostras também ficam para depois. Ver
+                # `APU._gerar_amostras`.
+                a._sem_amostra += 4
 
         # --- Porta serial ---
         if self.serial.transferindo:
             self.serial.step()
+
+    # ==================================================================
+    # Avanço em bloco
+    # ==================================================================
+    #
+    # O `tick4` acima é exato, mas custa um punhado de operações por M-cycle,
+    # mesmo quando nada acontece. E na maior parte do tempo nada acontece: um
+    # jogo típico passa a maior parte do quadro esperando o V-Blank, dormindo em
+    # HALT ou perguntando num laço se ele já chegou. Pokémon passa 93% dos
+    # passos da CPU em HALT; Tetris, 82% num laço de três instruções.
+    #
+    # Nesse tempo, cada periférico só faz contas triviais: o contador do timer
+    # soma 4, a PPU soma 4 ao dot, o som acumula tempo. As coisas que exigem
+    # atenção — um evento de vídeo, o estouro do TIMA, a batida do frame
+    # sequencer, a borda do relógio da serial — acontecem em instantes que dá
+    # para CALCULAR de antemão. Até o primeiro deles, avançar N M-cycles de uma
+    # vez dá exatamente o mesmo estado que N chamadas ao `tick4`; no instante em
+    # si, o `tick4` normal assume.
+    #
+    # A consequência que importa: dentro de um bloco nenhum periférico pede
+    # interrupção. Quem espera uma interrupção pode saltar de bloco em bloco.
+
+    def _livre(self, maximo):
+        """
+        Quantos T-cycles (múltiplo de 4) dá para avançar em bloco agora.
+
+        Devolve 0 quando o próximo M-cycle precisa do `tick4` completo.
+        """
+        n = maximo
+        t = self.timer
+        if t.recarga_pendente or t.recarregando:
+            return 0
+        d = self.dma
+        if d.ativo or d.atraso:
+            return 0
+        c = t.contador
+        if t.habilitado:
+            if t.sinal != (((c >> t.bit_sel) & 1) == 1):
+                return 0
+            # O TIMA sobe a cada vez que o contador cruza um múltiplo de P. O
+            # bloco pode atravessar quantas dessas bordas quiser, desde que
+            # pare antes da que estoura.
+            periodo = 2 << t.bit_sel
+            primeira = periodo - (c & (periodo - 1))
+            lim = primeira + (255 - t.tima) * periodo - 4
+            if lim < n:
+                n = lim
+        p = self.ppu
+        if p.ligado:
+            lim = p.proximo_evento - p.dot - 1
+            if lim < n:
+                n = lim
+        a = self.apu
+        if a.ligada:
+            if a._div_bit_anterior != ((c & 0x1000) != 0):
+                return 0
+            # O frame sequencer bate quando o bit 12 do contador cai.
+            lim = 0x2000 - (c & 0x1FFF) - 4
+            if lim < n:
+                n = lim
+        s = self.serial
+        if s.transferindo:
+            if s.bit_anterior != ((c >> 8) & 1):
+                return 0
+            lim = 0x200 - (c & 0x1FF) - 4
+            if lim < n:
+                n = lim
+        return n & ~3 if n > 0 else 0
+
+    def _avancar_livre(self, n):
+        """
+        Avança `n` T-cycles de uma vez. Só é válido com `n <= self._livre(...)`.
+
+        O resultado é idêntico ao de `n // 4` passos completos. Só mexe nos
+        periféricos: quem anda o relógio (`cycles`) é quem chama.
+        """
+        t = self.timer
+        c = t.contador
+        novo = (c + n) & 0xFFFF
+        if t.habilitado:
+            periodo = 2 << t.bit_sel
+            t.tima += (c + n) // periodo - c // periodo
+            t.sinal = ((novo >> t.bit_sel) & 1) == 1
+        t.contador = novo
+        p = self.ppu
+        if p.ligado:
+            p.dot += n
+        a = self.apu
+        if a.ligada:
+            a._div_bit_anterior = (novo & 0x1000) != 0
+            a._pendente += n
+            if a.audio_ativo:
+                a._sem_amostra += n
+        s = self.serial
+        if s.transferindo:
+            s.bit_anterior = (novo >> 8) & 1
+
+    def horizonte(self, sem_interrupcoes=False):
+        """
+        Quantos T-cycles faltam, no mínimo, até algum periférico poder pedir
+        uma interrupção — ou até o quadro acabar.
+
+        É uma estimativa conservadora: pode responder antes da hora, nunca
+        depois. Responder antes só faz o laço de espera ser pulado em pedaços
+        menores; responder depois mudaria o instante de uma interrupção.
+
+        Com `sem_interrupcoes`, quem pergunta garante que a CPU está com as
+        interrupções desligadas (IME = 0) e que vai continuar assim no trecho
+        pulado. Aí nenhum pedido, já feito ou por vir, muda o que ela faz, e só
+        o fim do quadro limita o pulo.
+        """
+        self.sincronizar()
+        h = self.limite_ciclos - self.cycles
+        if h < (1 << 61) and self.ppu.frame_pronto:
+            # Dentro de `rodar_frame`, com o quadro já pronto: ele termina ao
+            # fim desta instrução, e nenhum tempo pode ser pulado.
+            return 0
+        d = self.dma
+        if d.ativo or d.atraso:
+            return 0
+        if sem_interrupcoes:
+            p = self.ppu
+            if p.ligado:
+                if p.evento in _EVENTOS_ANTES_DO_LY and p.ly < 144:
+                    fim = (143 - p.ly) * 456 + (456 - p.dot)
+                else:
+                    fim = p.proximo_evento - p.dot
+                if fim < h:
+                    h = fim
+            return h
+        if self.ie & self.if_ & 0x1F:
+            # Uma interrupção já está pedida: ela pode ser atendida na próxima
+            # busca de opcode.
+            return 0
+        # Um pedido só importa se o IE deixar passar: com o bit desligado, ele
+        # fica parado no IF, e a CPU só o veria lendo o IF ou mexendo no IE —
+        # o que suja a volta. Então só as fontes habilitadas limitam o pulo.
+        ie = self.ie
+        t = self.timer
+        if t.recarga_pendente or t.recarregando:
+            return 0
+        c = t.contador
+        if t.habilitado and ie & 0x04:
+            periodo = 2 << t.bit_sel
+            estouro = periodo - (c & (periodo - 1)) + (255 - t.tima) * periodo
+            if estouro < h:
+                h = estouro
+        if self.serial.transferindo and ie & 0x08:
+            borda = 0x200 - (c & 0x1FF)
+            if borda < h:
+                h = borda
+        p = self.ppu
+        if p.ligado:
+            ate_evento = p.proximo_evento - p.dot
+            linha_normal = p.evento in _EVENTOS_ANTES_DO_LY and p.ly < 144
+            fontes = (p.stat & 0x78) if ie & 0x02 else 0
+            if (fontes & 0x38) or p.irq_em != _SEM_EVENTO or p.adiado \
+                    or not linha_normal:
+                # Com uma fonte de STAT ligada por modo, qualquer evento pode
+                # pedir.
+                if ate_evento < h:
+                    h = ate_evento
+            else:
+                # Sem elas, só o V-Blank pede — e ele também é o fim do quadro.
+                # Ele sai no fim da linha em que o LY vira 144.
+                vblank = (143 - p.ly) * 456 + (456 - p.dot)
+                if vblank < h:
+                    h = vblank
+                if fontes:
+                    # Só a fonte LY=LYC. Ela só pode subir quando a comparação
+                    # passa a valer, e isso acontece nos eventos do fim da linha
+                    # LYC - 1 (o E_IRQ_OAM já olha a linha seguinte) ou dentro
+                    # da própria linha LYC. Antes da linha LYC - 1, nada pede;
+                    # depois da LYC, só no quadro seguinte, já além do V-Blank.
+                    # Muitos jogos dividem a tela assim — o placar do Zelda é
+                    # uma interrupção de LYC —, e sem isto o laço de espera
+                    # seria pulado evento a evento, centenas de vezes por quadro.
+                    ly = p.ly
+                    lyc = p.lyc
+                    if ly < lyc - 1:
+                        d = (lyc - 1 - ly) * 456 - p.dot
+                        if d < h:
+                            h = d
+                    elif ly <= lyc:
+                        if ate_evento < h:
+                            h = ate_evento
+        return h
+
+    def pular_laco(self, periodo):
+        """
+        Pula voltas inteiras de um laço de espera, avançando só o tempo.
+
+        Quem chama garante que cada volta é idêntica à anterior e não toca em
+        nada que mude sozinho. Então a CPU só pode sair do laço quando uma
+        interrupção chegar — e nenhuma chega antes do `horizonte`. Todas as
+        voltas que cabem antes dele podem ser trocadas por tempo corrido, sem
+        executar uma única instrução.
+        """
+        h = self.horizonte()
+        if self.ly_lido >= 0:
+            ly = self._ly_parado()
+            if ly < h:
+                h = ly
+        voltas = (h - 4) // periodo
+        if voltas > 0:
+            self.avancar(voltas * periodo)
+
+    def _ly_parado(self):
+        """
+        Por quantos T-cycles, a partir de agora, o LY ainda lê `ly_lido`.
+
+        O caso que isto resolve é o laço que espera uma linha da tela:
+
+            espera: ldh a,(LY)
+                    cp b
+                    jr nz, espera
+
+        Ele lê um registrador, e um registrador pode mudar sozinho. Mas o LY só
+        muda em dois eventos da PPU — o E_LY, no dot 453 de cada linha, e o
+        E_153_LY0 —, então dá para saber até quando cada leitura vai dar o
+        mesmo valor que a última. Até lá, a volta é tão idêntica quanto a de um
+        laço que só lê a WRAM. Pokémon passa quadros inteiros num laço assim, a
+        duas mil voltas por quadro.
+
+        A resposta é conservadora: fora de uma linha comum, ou se o LY já não é
+        o que foi lido, é zero.
+        """
+        p = self.ppu
+        if not p.ligado:
+            # Com a tela desligada o LY fica em 0 até alguém escrever no LCDC.
+            return 1 << 62 if self.ly_lido == p.ly else 0
+        if p.ly != self.ly_lido or p.ly > 152:
+            return 0
+        if p.evento not in _LY_AINDA_NAO_MUDOU:
+            return 0
+        d = _DOT_DO_LY - p.dot
+        return d if d > 0 else 0
+
+    def avancar(self, n):
+        """
+        Avança `n` T-cycles, em blocos onde der e com o `tick4` onde precisar.
+
+        Equivale a `n // 4` chamadas ao `tick4`.
+        """
+        fim = self.cycles + n
+        tick4 = self.tick4
+        while self.cycles < fim:
+            # Até `prox - 4` nenhum periférico precisa de nada: basta andar o
+            # relógio. Eles alcançam o presente quando alguém olhar.
+            alvo = self.prox - 4
+            if alvo > fim:
+                alvo = fim
+            if alvo > self.cycles:
+                self.cycles = alvo
+            else:
+                tick4()
 
     def tick(self, t):
         """
@@ -201,8 +550,11 @@ class Machine:
         `tick4`, porque ele conta segundos de verdade: não faria diferença
         alguma consultá-lo um M-cycle antes ou depois.
         """
+        self.sincronizar()
+        self._reprogramar()
         for _ in range(t >> 2):
             self.tick4()
+        self.sincronizar()
 
         if self.cart.tem_rtc:
             self.cart.tick(t)
@@ -226,8 +578,10 @@ class Machine:
         # `DMA.conflito`.
         if self.dma.ativo and addr < 0xFF00:
             if addr >= 0xFE00:
+                self.sujo = True
                 return 0xFF
             if self.dma.conflito(addr):
+                self.sujo = True
                 return self.dma.valor
 
         # Leitura da ROM, sem intermediários. O cartucho mantém `off0` e `off1`
@@ -243,8 +597,11 @@ class Machine:
         # faixas do mapa. 0x8000 e 0x9FFF dão ambos 8 e 9, a faixa da VRAM.
         top = addr >> 12
         if top <= 9:
+            self.sujo = True
+            self.sincronizar()
             return self.ppu.ler_vram(addr)
         if top <= 0xB:
+            self.sujo = True
             return self.cart.read_ram(addr)
         if top <= 0xD:
             return self.wram[addr & 0x1FFF]
@@ -253,6 +610,19 @@ class Machine:
             # sobra dentro dos 8 KB — e é literalmente o que o chip fazia ao
             # não conferir os bits de cima.
             return self.wram[addr & 0x1FFF]
+        if addr < 0xFF80:
+            self.sincronizar()
+            if addr == 0xFF44:
+                # O LY não suja enquanto der o mesmo valor (ver `_ly_parado`).
+                # Duas leituras diferentes na mesma volta, sim.
+                ly = self.ppu.ly
+                lido = self.ly_lido
+                if lido < 0:
+                    self.ly_lido = ly
+                elif lido != ly:
+                    self.sujo = True
+                return ly
+            self.sujo = True
         if addr < 0xFF00 and self.ppu.ligado and self.ppu.modo_int == 2:
             # Ler FExx enquanto a PPU varre a tabela de sprites corrompe uma
             # fileira dela. Ver `PPU.corrupcao_oam_leitura`.
@@ -301,6 +671,7 @@ class Machine:
         esses valores como COMANDO para trocar de banco. Ver `cartridge.py`.
         """
         val &= 0xFF
+        self.sujo = True
 
         if self.dma.ativo and addr < 0xFF00 and (
                 addr >= 0xFE00 or self.dma.conflito(addr)):
@@ -310,6 +681,7 @@ class Machine:
         if top <= 7:
             self.cart.write_rom(addr, val)         # comando para o MBC
         elif top <= 9:
+            self.sincronizar()
             self.ppu.escrever_vram(addr, val)
         elif top <= 0xB:
             self.cart.write_ram(addr, val)
@@ -318,16 +690,22 @@ class Machine:
         elif addr < 0xFE00:
             self.wram[addr & 0x1FFF] = val         # eco da WRAM
         elif addr < 0xFEA0:
+            self.sincronizar()
             if self.ppu.ligado and self.ppu.modo_int == 2:
                 self.ppu.corrupcao_oam_escrita()
             self.ppu.escrever_oam(addr, val)
         elif addr < 0xFF00:
             # Faixa proibida: o valor some, mas a escrita ainda passa pelo
             # barramento da OAM — e corrompe, se a PPU estiver varrendo.
+            self.sincronizar()
             if self.ppu.ligado and self.ppu.modo_int == 2:
                 self.ppu.corrupcao_oam_escrita()
         elif addr < 0xFF80:
+            # Um registrador pode ligar o timer, mudar a STAT, disparar o DMA:
+            # o próximo evento pode ter chegado mais perto.
+            self.sincronizar()
             self.write_io(addr, val)
+            self._reprogramar()
         elif addr == 0xFFFF:
             self.ie = val
         else:
@@ -479,6 +857,11 @@ class Machine:
         self.apu.escrever(0xFF24, 0x77)   # volume geral no máximo
         self.apu.escrever(0xFF25, 0xF3)   # roteamento dos canais
 
+        # O estado acima é o do instante atual: o relógio preguiçoso parte
+        # daqui. Ver `tick4`.
+        self.sinc = self.cycles
+        self._reprogramar()
+
     # O símbolo ® que a ROM de boot desenha ao lado do logotipo. Ele não vem do
     # cartucho: está gravado na própria ROM de boot, 8 linhas de 1 byte.
     MARCA_REGISTRADA = bytes((0x3C, 0x42, 0xB9, 0xA5, 0xB9, 0xA5, 0x42, 0x3C))
@@ -552,6 +935,11 @@ class Machine:
         # A folga de uma linha inteira evita cortar por um fio um quadro
         # legítimo que tenha demorado um pouco mais que o previsto.
         limite = self.cycles + self.CICLOS_POR_QUADRO + 456
+        self.limite_ciclos = limite
+        # Quem mexeu no console entre um quadro e outro (o joypad, um teste)
+        # pode ter mudado o que vem a seguir.
+        self.sincronizar()
+        self._reprogramar()
 
         # As referências saem para variáveis locais antes do laço. Este teste
         # roda uma vez por instrução, centenas de milhares de vezes por quadro, e
@@ -571,11 +959,25 @@ class Machine:
                 # dormindo do que executando: em Pokémon, mais de 90% dos passos
                 # da CPU são HALT esperando o fim do quadro. Girar aqui dá
                 # exatamente o mesmo resultado pela metade do preço.
+                #
+                # E dá para ir além de um M-cycle por volta: até `prox`, o
+                # próximo evento de algum periférico, nada pode acordar a CPU,
+                # então o relógio salta direto para lá — os periféricos são
+                # preguiçosos (ver `tick4`) e alcançam o presente sozinhos. No
+                # evento em si, o `tick4` normal decide se a interrupção chegou.
                 while (cpu.halted
                        and not (self.ie & self.if_ & 0x1F)
                        and not ppu.frame_pronto
                        and self.cycles < limite):
-                    tick4()
+                    alvo = self.prox - 4
+                    if alvo > limite:
+                        alvo = limite
+                    if alvo > self.cycles:
+                        self.cycles = alvo
+                    else:
+                        tick4()
             passo()
 
+        self.limite_ciclos = 1 << 62
+        self.sincronizar()
         return ppu.framebuffer

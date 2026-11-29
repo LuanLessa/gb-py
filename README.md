@@ -388,9 +388,11 @@ Dá para conferir sem benchmark, jogando: a barra de título mostra
 `, N na tela` quando começa a pular. A segunda forma significa que a máquina
 está no limite.
 
-Medições nossas, para calibrar a expectativa: um computador atual roda Zelda a
-100% sob CPython, com todos os quadros. Uma máquina modesta pode precisar do
-PyPy — e o emulador avisa sozinho quando for o caso, com o número medido ali.
+Medições nossas, para calibrar a expectativa: na máquina de desenvolvimento,
+sob CPython 3.14 e com som, Zelda roda a 1,7x, Pokémon a 2,4x e
+Tetris a 2,9x — todos com todos os quadros. Uma máquina modesta pode
+precisar do PyPy, e o emulador avisa sozinho quando for o caso, com o número
+medido ali.
 
 Rodar sob **PyPy** em vez do Python comum faz a maior diferença isolada — o
 emulador passa de arrastado para folgado.
@@ -427,6 +429,62 @@ com a duração em cache, a busca de sprites feita uma vez por quadro em vez de
 uma vez por linha, e os detalhes rápidos demais para valer um evento (a OAM
 livre por 2 dots) calculados só quando a CPU olha. O que sobrou é o custo de a
 linha ter seis instantes que importam em vez de três.
+
+### Tempo real no CPython, sem perder um bit
+
+Depois veio a pergunta contrária: dá para chegar a 100% no Python comum sem
+abrir mão de nada? Deu. Mesma máquina, CPython 3.14:
+
+| Jogo | Antes, sem som | Agora, sem som | Agora, com som |
+|---|---|---|---|
+| Zelda | 0,74x | 1,93x | 1,73x |
+| Pokémon Blue | 1,19x | 2,91x | 2,37x |
+| Tetris | 0,83x | 3,56x | 2,88x |
+
+Nenhuma das ideias é aproximação. Todas partem da mesma observação: o
+emulador gastava quase todo o tempo calculando coisas cujo resultado já se
+sabia.
+
+- **O relógio preguiçoso** (`Machine.tick4`). Cada acesso da CPU à memória
+  avançava timer, PPU, som e serial em 4 T-cycles, quase um milhão de vezes por
+  segundo — e em quase todas nada acontecia além de contar. Agora o `tick4` só
+  anda o relógio e compara com o próximo instante em que algum periférico
+  precisa de atenção, calculado de antemão. Os periféricos ficam parados e
+  alcançam o presente de uma vez quando a CPU olha para eles.
+- **Os laços de espera** (`CPU.laco_para_tras`). Um jogo passa boa parte do
+  quadro num laço que pergunta "já chegou o V-Blank?". Se uma volta termina com
+  os registradores iguais aos da anterior, sem ter escrito nada nem lido nada
+  que mude sozinho, a próxima será igual — até a próxima interrupção, cujo
+  instante `Machine.horizonte` sabe calcular. As voltas são trocadas por tempo
+  corrido. O LY, embora mude sozinho, só muda em instantes conhecidos, então o
+  laço que espera uma linha da tela também entra; e uma interrupção de LYC só
+  pode chegar perto da linha LYC, então o laço do Zelda é pulado em poucos
+  saltos por quadro, e não um por evento de vídeo.
+- **Os laços de atraso** (`CPU._laco_de_atraso`). `dec bc / ld a,b / or c /
+  jr nz` não espera nada: gasta tempo contando. O efeito de `k` voltas se
+  escreve numa linha, e Pokémon passava quadros inteiros da abertura ali.
+- **O fundo por colagem** (`PPU._desenhar_fundo`). As linhas de tile ficam
+  guardadas já desmontadas, e uma linha da tela vira 32 pedaços juntados e
+  recortados com operações que rodam em C. A validade é conferida comparando a
+  área de tiles inteira com a cópia anterior — um `memcmp` de 6 KB, mais barato
+  que confiar que todo mundo avisa quando escreve.
+- **As amostras de áudio preguiçosas** (`APU._gerar_amostras`). Os canais só
+  mudam quando a CPU toca num registrador de som ou o frame sequencer bate.
+  Entre uma coisa e outra, a amostra de qualquer instante pode ser calculada
+  depois — e são, todas de uma vez, num laço com o estado em variáveis locais.
+
+**Como se sabe que nada mudou.** Um roteiro de verificação calcula, a cada
+quadro, um hash do estado inteiro da máquina — registradores, todas as
+memórias, os contadores de cada periférico, a imagem e as amostras de som — e
+compara com a versão anterior às otimizações: 1500 quadros de cada jogo, com e
+sem teclas apertadas, idênticos. Além disso, todas as baterias de testes
+continuam passando (Blargg 38/38, Mooneye 96/96, Mealybug 24/24).
+
+A única diferença encontrada foi a favor: a versão antiga marcava o instante de
+cada amostra somando um número de ponto flutuante (95,108... T-cycles), e o
+erro de arredondamento acumulado deslocava de vez em quando uma amostra em um
+M-cycle. A cadência agora é inteira e exata, e com ela os dois lados batem bit a
+bit.
 
 ### Quando sobra velocidade e a imagem ainda engasga
 

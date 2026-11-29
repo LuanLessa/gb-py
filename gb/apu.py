@@ -630,7 +630,14 @@ class APU:
     # A APU gera amostras já nesta taxa para que o frontend não precise
     # reamostrar nada.
     TAXA_SAIDA = 44100
-    T_POR_AMOSTRA = 4194304 / TAXA_SAIDA
+
+    # A cadência das amostras em aritmética INTEIRA e exata: cada T-cycle soma
+    # TAXA_SAIDA ao acumulador, e uma amostra sai a cada RELOGIO acumulado.
+    # É a mesma conta que "uma amostra a cada 95,1 T-cycles", sem o erro de
+    # arredondamento de um float — e permite calcular direto quantos M-cycles
+    # faltam para a próxima amostra, sem somar de 4 em 4.
+    RELOGIO = 4194304
+    POR_M_CYCLE = 4 * TAXA_SAIDA
 
     def __init__(self, bus):
         self.bus = bus
@@ -657,8 +664,14 @@ class APU:
         # viravam trabalho para o coletor de lixo. Sob PyPy isso aparecia como
         # picos de dezenas de milissegundos no meio do jogo.
         self.audio_ativo = False
-        self.buffer = array("h")
-        self._acum_amostra = 0.0
+        self._buffer = array("h")
+        self._acum_amostra = 0
+
+        # O tempo que ainda não passou pela geração de amostras, em T-cycles.
+        # É sempre um pedaço do fim de `_pendente`: as amostras são geradas
+        # tarde, todas de uma vez, quando alguém precisa delas. Ver
+        # `_gerar_amostras`.
+        self._sem_amostra = 0
 
         # T-cycles que já passaram mas ainda não foram aplicados aos canais.
         # Ver `sincronizar`.
@@ -682,7 +695,7 @@ class APU:
         literalmente um fio ligado no divisor, e é por isso que escrever em FF04
         no momento certo bagunça o ritmo do som.
 
-        Este método tem uma cópia inline dentro de `Machine.tick4`.
+        Este método tem uma cópia inline dentro de `Machine._passo_completo`.
         """
         bit = (self.bus.timer.contador & 0x1000) != 0
         if self._div_bit_anterior and not bit:
@@ -695,13 +708,10 @@ class APU:
         self._pendente += 4
 
         # A mixagem só roda se houver alguém ouvindo. Quem liga isso é o
-        # frontend, ao abrir a saída de áudio.
+        # frontend, ao abrir a saída de áudio. E ela também fica para depois:
+        # ver `_gerar_amostras`.
         if self.audio_ativo:
-            self._acum_amostra += 4
-            if self._acum_amostra >= self.T_POR_AMOSTRA:
-                self._acum_amostra -= self.T_POR_AMOSTRA
-                self.sincronizar()
-                self.amostrar()
+            self._sem_amostra += 4
 
     def sincronizar(self):
         """
@@ -725,6 +735,8 @@ class APU:
         cinquenta vezes. A única exceção é o LFSR do ruído, que é iterativo — e
         por isso o laço dele continua lá.
         """
+        if self._sem_amostra:
+            self._gerar_amostras()
         t = self._pendente
         if not t:
             return
@@ -745,6 +757,234 @@ class APU:
         c = self.ch4
         if c.habilitado or c.dac_ligado:
             c.step(t)
+
+    @property
+    def buffer(self):
+        """As amostras PCM geradas até agora (L, R, L, R...)."""
+        if self._sem_amostra:
+            self._gerar_amostras()
+        return self._buffer
+
+    def _gerar_amostras(self):
+        """
+        Gera as amostras atrasadas: as de todo o tempo em `_sem_amostra`.
+
+        As amostras também são preguiçosas. Gerar cada uma na hora exigia trazer
+        o som para o presente 44 mil vezes por segundo, e com isso o resto do
+        emulador nunca conseguia avançar o som em blocos maiores que uma
+        amostra.
+
+        Adiar é exato pelo mesmo motivo de sempre: entre duas mudanças de
+        registrador e duas batidas do frame sequencer, os canais só andam a
+        fase, que é função do tempo. Então a amostra do instante X pode ser
+        calculada depois de X, desde que antes da próxima mudança — e é
+        `sincronizar`, chamado antes de toda mudança, que a gera. O resto do
+        caminho é `buffer` e `consumir_audio`, para quem vai ouvir.
+
+        Os canais ficam exatamente onde ficariam: avançados até a última
+        amostra, com o resto do tempo como dívida em `_pendente`.
+        """
+        m = self._sem_amostra >> 2
+        self._pendente -= self._sem_amostra
+        self._sem_amostra = 0
+        self._avancar_amostrando(m)
+
+    def _avancar_amostrando(self, m):
+        """
+        Avança `m` M-cycles, gerando as amostras de áudio que caírem neles.
+
+        É o mesmo que `m` chamadas a `step` — e o resultado é conferido bit a
+        bit —, mas escrito para o caso em que nada mais acontece no meio: nenhum
+        registrador de som é tocado e o frame sequencer não bate. Quem chama
+        (`_gerar_amostras`) garante isso.
+
+        Nessa situação a única coisa que muda nos canais é a fase da onda, e
+        cada amostra pedia meia dúzia de chamadas de método: `sincronizar`, o
+        `step` de cada canal, a mixagem, a gravação no buffer. Aqui o estado dos
+        canais é carregado em variáveis locais UMA vez, as amostras do bloco
+        inteiro são geradas num laço só, com a mesma aritmética dos métodos
+        originais, e o estado é devolvido no fim.
+
+        Duas sutilezas garantem que o resultado seja idêntico, e não parecido:
+
+          - Avançar um canal de `a` e depois de `b` T-cycles dá o mesmo estado
+            que avançar `a + b` de uma vez (ver o `step` de cada um). Então
+            pouco importa que o tempo depois da última amostra fique como
+            dívida em `_pendente`, como antes.
+          - A mixagem é feita com as MESMAS expressões, na mesma ordem, de
+            `_calcular_amostra`. Em ponto flutuante, `(a + b) + c` e
+            `a + (b + c)` podem diferir no último bit, e o filtro do capacitor
+            carregaria a diferença para sempre.
+        """
+        acum = self._acum_amostra
+        passo = self.POR_M_CYCLE
+        relogio = self.RELOGIO
+        faltam = (relogio - acum + passo - 1) // passo
+        if faltam > m:
+            # Nenhuma amostra no bloco: só a dívida de tempo cresce.
+            self._acum_amostra = acum + m * passo
+            self._pendente += m << 2
+            return
+
+        # --- Os canais, em variáveis locais ---
+        c1 = self.ch1
+        anda1 = c1.habilitado or c1.dac_ligado
+        t1 = c1.timer
+        f1 = c1.freq
+        p1 = c1.pos_duty
+        onda1 = DUTIES[c1.duty]
+        vol1 = c1.env.volume
+        tocando1 = c1.habilitado
+        dac1 = c1.dac_ligado
+
+        c2 = self.ch2
+        anda2 = c2.habilitado or c2.dac_ligado
+        t2 = c2.timer
+        f2 = c2.freq
+        p2 = c2.pos_duty
+        onda2 = DUTIES[c2.duty]
+        vol2 = c2.env.volume
+        tocando2 = c2.habilitado
+        dac2 = c2.dac_ligado
+
+        c3 = self.ch3
+        anda3 = c3.habilitado or c3.dac_ligado
+        tocando3 = c3.habilitado
+        dac3 = c3.dac_ligado
+        t3 = c3.timer
+        f3 = c3.freq
+        pos3 = c3.pos
+        amostra3 = c3.amostra
+        ultimo3 = c3.ultimo_byte_lido
+        busca3 = c3.busca_agora
+        vcod3 = c3.volume_cod
+        wave = self.wave_ram
+
+        c4 = self.ch4
+        anda4 = (c4.habilitado or c4.dac_ligado) and c4.shift < 14
+        t4 = c4.timer
+        lfsr = c4.lfsr
+        periodo4 = DIVISORES[c4.divisor_cod] << c4.shift
+        curta = c4.largura_curta
+        vol4 = c4.env.volume
+        tocando4 = c4.habilitado
+        dac4 = c4.dac_ligado
+
+        nr51 = self.nr51
+        nr50 = self.nr50
+        ganho_e = (((nr50 >> 4) & 7) + 1) * 0.03125
+        ganho_d = ((nr50 & 7) + 1) * 0.03125
+        cap = self._capacitor
+        cap_e = cap[0]
+        cap_d = cap[1]
+        decai = self.decaimento
+        poe = self._buffer.append
+
+        # A primeira amostra paga também a dívida que já existia.
+        g = self._pendente + (faltam << 2)
+        while True:
+            m -= faltam
+            acum += faltam * passo - relogio
+
+            # --- Avança cada canal `g` T-cycles (os `step` de cada classe) ---
+            if anda1:
+                tm = t1 - g
+                if tm > 0:
+                    t1 = tm
+                else:
+                    per = (2048 - f1) * 4
+                    k = (-tm) // per + 1
+                    p1 = (p1 + k) & 7
+                    t1 = tm + k * per
+            if anda2:
+                tm = t2 - g
+                if tm > 0:
+                    t2 = tm
+                else:
+                    per = (2048 - f2) * 4
+                    k = (-tm) // per + 1
+                    p2 = (p2 + k) & 7
+                    t2 = tm + k * per
+            if anda3:
+                if not tocando3:
+                    busca3 = False
+                else:
+                    tm = t3 - g
+                    if tm > 0:
+                        t3 = tm
+                        busca3 = False
+                    else:
+                        per = (2048 - f3) * 2
+                        k = (g - t3) // per + 1
+                        pos3 = (pos3 + k) & 31
+                        ultimo3 = pos3 >> 1
+                        b = wave[ultimo3]
+                        amostra3 = (b >> 4) if (pos3 & 1) == 0 else (b & 0x0F)
+                        busca3 = (t3 - 1 + (k - 1) * per) == g - 1
+                        t3 = t3 + k * per - g
+            if anda4:
+                tm = t4 - g
+                if tm > 0:
+                    t4 = tm
+                else:
+                    k = (-tm) // periodo4 + 1
+                    t4 = tm + k * periodo4
+                    if curta:
+                        for _ in range(k):
+                            bit = (lfsr ^ (lfsr >> 1)) & 1
+                            lfsr = ((lfsr >> 1) | (bit << 14)) & 0x7FBF | (bit << 6)
+                    else:
+                        for _ in range(k):
+                            bit = (lfsr ^ (lfsr >> 1)) & 1
+                            lfsr = (lfsr >> 1) | (bit << 14)
+
+            # --- A mixagem, exatamente como em `_calcular_amostra` ---
+            v1 = (DAC[onda1[p1] * vol1] if tocando1 else DAC0) if dac1 else 0.0
+            v2 = (DAC[onda2[p2] * vol2] if tocando2 else DAC0) if dac2 else 0.0
+            v3 = (DAC[amostra3 >> (vcod3 - 1)]
+                  if (tocando3 and vcod3) else DAC0) if dac3 else 0.0
+            v4 = (DAC[(~lfsr & 1) * vol4] if tocando4 else DAC0) if dac4 else 0.0
+            esq = ((v1 if nr51 & 0x10 else 0.0) + (v2 if nr51 & 0x20 else 0.0)
+                   + (v3 if nr51 & 0x40 else 0.0) + (v4 if nr51 & 0x80 else 0.0))
+            dir_ = ((v1 if nr51 & 0x01 else 0.0) + (v2 if nr51 & 0x02 else 0.0)
+                    + (v3 if nr51 & 0x04 else 0.0) + (v4 if nr51 & 0x08 else 0.0))
+            esq *= ganho_e
+            dir_ *= ganho_d
+            se = esq - cap_e
+            cap_e = esq - se * decai
+            sd = dir_ - cap_d
+            cap_d = dir_ - sd * decai
+            # PCM de 16 bits, com saturação: a soma dos canais pode passar de
+            # 1, e cortar no limite é melhor que deixar o valor dar a volta e
+            # virar um estalo.
+            poe(-32768 if se < -1.0 else 32767 if se > 1.0 else int(se * AMPLITUDE))
+            poe(-32768 if sd < -1.0 else 32767 if sd > 1.0 else int(sd * AMPLITUDE))
+
+            faltam = (relogio - acum + passo - 1) // passo
+            if faltam > m:
+                break
+            g = faltam << 2
+
+        # --- Devolve o estado ---
+        c1.timer = t1
+        c1.pos_duty = p1
+        c2.timer = t2
+        c2.pos_duty = p2
+        if anda3:
+            c3.busca_agora = busca3
+            if tocando3:
+                c3.timer = t3
+                c3.pos = pos3
+                c3.amostra = amostra3
+                c3.ultimo_byte_lido = ultimo3
+        c4.timer = t4
+        c4.lfsr = lfsr
+        cap[0] = cap_e
+        cap[1] = cap_d
+        self._esq = se
+        self._dir = sd
+        self._acum_amostra = acum + m * passo
+        self._pendente = m << 2
 
     def _avancar_fs(self):
         """Um passo do frame sequencer, seguindo a tabela do topo do arquivo."""
@@ -775,22 +1015,6 @@ class APU:
     # ==================================================================
     # Mixagem
     # ==================================================================
-    def amostrar(self):
-        """
-        Gera uma amostra e a grava no buffer já convertida para PCM de 16 bits.
-
-        Nada é alocado no caminho, porque isto roda 44100 vezes por segundo
-        emulado. O `int(e * AMPLITUDE)` com os limites em volta é uma saturação:
-        a soma dos quatro canais pode passar de 1, e cortar no limite é melhor do
-        que deixar o valor dar a volta e virar um estalo.
-        """
-        self._calcular_amostra()
-        b = self.buffer
-        e = self._esq
-        d = self._dir
-        b.append(-32768 if e < -1.0 else 32767 if e > 1.0 else int(e * AMPLITUDE))
-        b.append(-32768 if d < -1.0 else 32767 if d > 1.0 else int(d * AMPLITUDE))
-
     def _misturar(self):
         """A última amostra como par de floats. Usado pelos testes."""
         self._calcular_amostra()
@@ -863,8 +1087,10 @@ class APU:
         Trocar o buffer em vez de esvaziá-lo evita que o frontend fique com uma
         referência para algo que a emulação continua modificando.
         """
-        buf = self.buffer
-        self.buffer = array("h")
+        if self._sem_amostra:
+            self._gerar_amostras()
+        buf = self._buffer
+        self._buffer = array("h")
         return buf
 
     # ==================================================================
