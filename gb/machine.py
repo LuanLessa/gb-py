@@ -66,11 +66,16 @@ from .joypad import Joypad
 # DMG — a Pan Docs documenta esse número, medido em hardware.
 #
 # Os 8 bits de BAIXO não estão documentados em lugar nenhum, porque nenhum
-# programa consegue lê-los. Mas eles importam: o teste `boot_div` da Mooneye lê
-# o DIV algumas instruções depois de 0x0100, e nesse intervalo o contador andou
-# o suficiente para o byte baixo decidir se o alto virou. O valor abaixo foi
-# encontrado varrendo os 256 possíveis contra esse teste.
-DIV_POS_BOOT = 0xABCC
+# programa consegue lê-los diretamente. Mas eles importam: o teste `boot_div`
+# da Mooneye lê o DIV seis vezes, espaçadas de modo a cair exatamente antes e
+# depois de cada incremento, e só um valor faz as seis leituras baterem.
+#
+# Uma versão anterior varreu os 256 candidatos e não achou nenhum — e concluiu,
+# errado, que o problema era o valor. Não era: a CPU despachava interrupções
+# com 1 M-cycle de diferença do hardware, e isso deslocava a fase de tudo o que
+# vinha antes do teste. Corrigido o despacho (ver `CPU.step`), um rastro das
+# seis leituras mostrou o contador 4 T-cycles adiantado.
+DIV_POS_BOOT = 0xABC8
 
 
 class Machine:
@@ -214,12 +219,16 @@ class Machine:
         aqui, e adiar esse teste custaria comparações inúteis milhões de vezes
         por segundo.
         """
-        # Durante uma cópia automática de sprites, a CPU perde o barramento
-        # EXTERNO e qualquer leitura devolve 0xFF. Os registradores e a HRAM
-        # ficam de fora do bloqueio por serem internos ao chip — e é exatamente
-        # por isso que a rotina de espera do DMA precisa rodar da HRAM.
+        # Durante uma cópia automática de sprites, a CPU perde o barramento que
+        # o DMA está usando e lê o byte que passa por ele. Os registradores e a
+        # HRAM ficam de fora por serem internos ao chip — e é exatamente por
+        # isso que a rotina de espera do DMA precisa rodar da HRAM. Ver
+        # `DMA.conflito`.
         if self.dma.ativo and addr < 0xFF00:
-            return 0xFF
+            if addr >= 0xFE00:
+                return 0xFF
+            if self.dma.conflito(addr):
+                return self.dma.valor
 
         # Leitura da ROM, sem intermediários. O cartucho mantém `off0` e `off1`
         # atualizados com o deslocamento de cada banco, então isto é uma soma e
@@ -293,7 +302,8 @@ class Machine:
         """
         val &= 0xFF
 
-        if self.dma.ativo and addr < 0xFF00:
+        if self.dma.ativo and addr < 0xFF00 and (
+                addr >= 0xFE00 or self.dma.conflito(addr)):
             return
 
         top = addr >> 12

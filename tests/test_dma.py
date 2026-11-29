@@ -1,9 +1,9 @@
 """
 Testes da cópia automática de sprites: duração, cópia byte a byte e bloqueio.
 
-O caso mais importante é o do BLOQUEIO. Durante a cópia, a CPU perde o acesso à
-memória externa e tudo que ela lê vira 0xFF — ROM inclusive, o que significa que
-ela nem consegue buscar instruções. Um emulador que esqueça esse detalhe roda
+O caso mais importante é o do BLOQUEIO. Durante a cópia, a CPU perde o acesso ao
+barramento que o DMA está usando — ROM inclusive, o que significa que ela nem
+consegue buscar instruções. Um emulador que esqueça esse detalhe roda
 todos os jogos normalmente, porque eles se protegem executando da HRAM; o que
 quebra é a ROM de teste, que o verifica de propósito.
 
@@ -60,19 +60,20 @@ def teste_duracao_160_m_cycles():
 
 def teste_bloqueia_barramento():
     """
-    Durante a cópia, a CPU lê 0xFF de tudo que seja memória externa.
+    Durante a cópia, a CPU perde o barramento que o DMA está usando.
 
-    Inclusive da ROM, o que significa que ela nem consegue buscar instruções. É por
-    isso que todo jogo copia uma rotina de espera para a HRAM antes de disparar o
-    DMA.
+    Ela não lê 0xFF ali: lê o byte que o DMA acabou de pôr nos fios, porque os
+    dois olham para o mesmo barramento. Na prática dá no mesmo para um jogo — a
+    instrução buscada sai errada —, e é por isso que todo jogo copia uma rotina
+    de espera para a HRAM antes de disparar o DMA.
     """
     m = maquina_com_fonte()
     m.wram[0x1000] = 0x5A            # 0xD000
     m.bus_write(0xFF46, 0xC0)
-    m.tick(4 * 3)                    # DMA em andamento
+    m.tick(4 * 4)                    # atraso de 2, depois copiou C000 e C001
 
-    s.igual(m.bus_read(0xD000), 0xFF,
-            "durante o DMA a CPU lê 0xFF no barramento externo")
+    s.igual(m.bus_read(0xD000), m.wram[1],
+            "durante o DMA a CPU lê o byte que o DMA está copiando")
 
     m.hram[0] = 0x33
     s.igual(m.bus_read(0xFF80), 0x33,
@@ -81,9 +82,29 @@ def teste_bloqueia_barramento():
     s.igual(m.bus_read(0xFF46), 0xC0,
             "os registradores de I/O continuam acessíveis durante o DMA")
 
+    s.igual(m.bus_read(0xFE00), 0xFF,
+            "a OAM, destino da cópia, lê 0xFF")
+
+    m.ppu.vram[0x10] = 0x77
+    s.igual(m.bus_read(0x8010), 0x77,
+            "copiando da WRAM, a VRAM (outro barramento) continua livre")
+
     m.bus_write(0xD000, 0x99)
     s.igual(m.wram[0x1000], 0x5A,
-            "escritas no barramento externo são descartadas durante o DMA")
+            "escritas no barramento ocupado são descartadas durante o DMA")
+
+
+def teste_dma_da_vram_libera_a_wram():
+    """Copiando da VRAM, é o barramento externo que fica livre."""
+    m = maquina_com_fonte()
+    m.wram[0x1000] = 0x5A
+    m.ppu.vram[1] = 0x42
+    m.bus_write(0xFF46, 0x80)
+    m.tick(4 * 4)
+    s.igual(m.bus_read(0xD000), 0x5A,
+            "copiando da VRAM, a CPU lê a WRAM normalmente")
+    s.igual(m.bus_read(0x8000), m.ppu.vram[1],
+            "e na VRAM lê o byte que o DMA está copiando")
 
 
 def teste_reinicio_do_dma():

@@ -237,12 +237,12 @@ jeito, com os dois concordando sobre a coisa errada. As ROMs da Blargg foram
 escritas por terceiros e calibradas contra o hardware real. Elas não sabem nada
 sobre este projeto.
 
-**Mooneye Test Suite: 74 de 89 aplicáveis.** Outra suíte de terceiros, mais dura
-que a da Blargg em temporização. Passam inteiros os grupos de vídeo (PPU),
-temporizador, MBC2, MBC5, bits inexistentes, DAA, interrupções e cópia de
-sprites; o MBC1 falha em um caso. As falhas restantes se concentram nos nove
-testes de temporização de salto, chamada e retorno, e em três testes do estado
-pós-boot.
+**Mooneye Test Suite: 96 de 96 aplicáveis.** Outra suíte de terceiros, mais
+dura que a da Blargg em temporização: cada teste confere o instante exato de um
+evento, e errar por um M-cycle reprova. Passam todos os grupos — CPU,
+interrupções, timer, PPU, DMA, serial, os três MBCs e o teste visual de
+prioridade de sprites. As 18 ROMs que ficam de fora exigem outro hardware
+(Color, Super Game Boy, Advance, Pocket ou a primeira revisão do DMG).
 
 **dmg-acid2: passa.** O teste de renderização — uma carinha que só sai certa se
 prioridade de sprites, janela, espelhamento e paletas estiverem todos corretos.

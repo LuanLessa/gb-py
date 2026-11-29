@@ -62,10 +62,16 @@ def teste_clock_externo_nao_transmite():
 
 
 def teste_duracao_de_4096_t_cycles():
-    """Oito bits a 512 T-cycles cada. A duração é o que as ROMs de teste dependem."""
+    """
+    Oito bits a 512 T-cycles cada, contados no relógio do DIV.
+
+    Zerando o DIV logo antes, o contador fica alinhado com a escrita no SC, e a
+    transferência leva exatamente os 4096 T-cycles dos oito pulsos.
+    """
     m = maquina_de_teste()
     m.if_ = 0
     m.bus_write(0xFF01, 0x48)
+    m.bus_write(0xFF04, 0x00)                  # zera o contador do DIV
     m.bus_write(0xFF02, 0x81)
 
     m.tick(4096 - 4)
@@ -75,6 +81,29 @@ def teste_duracao_de_4096_t_cycles():
     m.tick(4)
     s.checar(not (m.bus_read(0xFF02) & 0x80), "o bit 7 é limpo ao terminar")
     s.checar(bool(m.if_ & 0x08), "a interrupção de serial é pedida no fim")
+
+
+def teste_relogio_segue_o_div():
+    """
+    O relógio da serial é um bit do contador do DIV, e não um cronômetro
+    disparado pela escrita no SC.
+
+    Começando a transferência 300 T-cycles depois de zerar o DIV, o primeiro
+    pulso não vem 512 T-cycles depois da escrita, e sim quando o contador do
+    DIV chega a 512 — e o fim também se alinha ao contador, não à escrita.
+    [mooneye/boot_sclk_align]
+    """
+    m = maquina_de_teste()
+    m.if_ = 0
+    m.bus_write(0xFF04, 0x00)
+    m.tick(300)
+    m.bus_write(0xFF02, 0x81)
+    m.tick(4096 - 300 - 4)
+    s.checar(not (m.if_ & 0x08), "um M-cycle antes do contador chegar a 4096, ainda não")
+    m.tick(4)
+    s.checar(bool(m.if_ & 0x08),
+             "a transferência termina com o contador do DIV em 4096, e não "
+             "4096 T-cycles depois da escrita")
 
 
 def teste_sb_recebe_uns():

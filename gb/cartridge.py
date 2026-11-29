@@ -173,15 +173,33 @@ class MBC1:
         # pedidos de banco além do fim do arquivo, dando a volta em vez de ler
         # lixo. É o que o hardware faz.
         self.mascara_rom = max(1, len(cart.rom) // 0x4000) - 1
+
+        # MBC1 "MULTICART" (MBC1M). Coletâneas como a Bomberman Collection
+        # usam o mesmo chip com uma fiação diferente: o bit 4 do banco baixo
+        # não está ligado, e os 2 bits altos entram uma posição abaixo. Assim um
+        # cartucho de 1 MB vira quatro jogos de 256 KB, cada um com seu banco 0
+        # — e o modo 1 escolhe qual jogo aparece em 0000-3FFF.
+        #
+        # Nada no cabeçalho avisa. O jeito de reconhecer, usado pelos
+        # emuladores de referência, é procurar o logotipo da Nintendo também
+        # no começo do banco 0x10: só uma coletânea tem um segundo cabeçalho
+        # ali. [mooneye/multicart_rom_8Mb]
+        rom = cart.rom
+        logo = rom[0x104:0x134]
+        self.multicart = (len(rom) == 0x100000
+                          and rom[0x40104:0x40134] == logo and any(logo))
+        self.desloc_alto = 4 if self.multicart else 5
+        self.mascara_baixo = 0x0F if self.multicart else 0x1F
         self._atualizar_offsets()
 
     def _banco_rom(self):
-        return (((self.banco_alto << 5) | self.banco_baixo) & self.mascara_rom)
+        return (((self.banco_alto << self.desloc_alto)
+                 | (self.banco_baixo & self.mascara_baixo)) & self.mascara_rom)
 
     def _banco_janela0(self):
         # No modo avançado, até a janela "fixa" pode trocar de banco. É assim
         # que um cartucho de 1 MB alcança a segunda metade da ROM.
-        return ((self.banco_alto << 5) & self.mascara_rom) if self.modo else 0
+        return ((self.banco_alto << self.desloc_alto) & self.mascara_rom) if self.modo else 0
 
     def _banco_janela1(self):
         return self._banco_rom()
@@ -199,7 +217,7 @@ class MBC1:
     def read_rom(self, addr):
         rom = self.cart.rom
         if addr < 0x4000:
-            banco = ((self.banco_alto << 5) & self.mascara_rom) if self.modo else 0
+            banco = self._banco_janela0()
             end = banco * 0x4000 + addr
         else:
             end = self._banco_rom() * 0x4000 + (addr - 0x4000)

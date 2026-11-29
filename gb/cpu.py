@@ -241,7 +241,7 @@ class CPU:
         bus.tick4()
 
         pc = self.reg16[PC]
-        if pc < 0x8000 and not bus.dma.ativo:
+        if pc < 0x8000 and not (bus.dma.ativo and not bus.dma.na_vram):
             # `off0` e `off1` são deslocamentos que o cartucho mantém
             # atualizados para indicar qual banco está visível em cada metade da
             # janela de ROM. Somá-los ao endereço dá a posição real dentro do

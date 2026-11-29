@@ -40,6 +40,10 @@ IRQ_SERIAL = 0x08
 # interno. Um byte inteiro leva 4096 T-cycles, quase um vigésimo de quadro.
 T_POR_BIT = 512
 
+# Qual bit do contador do DIV dá o relógio: o bit 8 muda a cada 256 T-cycles,
+# e portanto desce uma vez a cada 512 — os 8192 Hz da porta.
+BIT_DO_RELOGIO = 8
+
 
 class Serial:
     def __init__(self, bus):
@@ -48,7 +52,7 @@ class Serial:
         self.sc = 0x7E        # FF02 — controle
         self.transferindo = False
         self.bits_restantes = 0
-        self.contador = 0
+        self.bit_anterior = 0
 
         # Tudo que o console mandou pela porta desde que ligou. Não faz parte do
         # hardware: é o gravador que permite aos testes lerem o que a ROM disse.
@@ -70,10 +74,14 @@ class Serial:
         if not self.transferindo:
             return
 
-        self.contador += 4
-        while self.contador >= T_POR_BIT:
-            self.contador -= T_POR_BIT
-
+        # O relógio da serial não tem contador próprio: ele é um dos bits do
+        # MESMO contador que move o DIV e o timer. Cada borda de descida desse
+        # bit empurra um bit do SB. A consequência medida em hardware é que o
+        # primeiro pulso não vem 512 T-cycles depois da escrita no SC, e sim na
+        # próxima borda do contador — que pode estar a qualquer distância.
+        # [mooneye/boot_sclk_align]
+        bit = (self.bus.timer.contador >> BIT_DO_RELOGIO) & 1
+        if self.bit_anterior and not bit:
             self.sb = ((self.sb << 1) | 0x01) & 0xFF
             self.bits_restantes -= 1
 
@@ -81,7 +89,7 @@ class Serial:
                 self.transferindo = False
                 self.sc &= 0x7F                 # o bit 7 se apaga sozinho ao fim
                 self.bus.if_ |= IRQ_SERIAL
-                break
+        self.bit_anterior = bit
 
     # ------------------------------------------------------------------
     def ler_sb(self):
@@ -113,7 +121,7 @@ class Serial:
             self.saida.append(self.sb)
             self.transferindo = True
             self.bits_restantes = 8
-            self.contador = 0
+            self.bit_anterior = (self.bus.timer.contador >> BIT_DO_RELOGIO) & 1
         elif val & 0x80:
             # Começar com o relógio do OUTRO console. Sem cabo, nenhum pulso
             # chega e a transferência simplesmente nunca anda.

@@ -47,6 +47,11 @@ class DMA:
         self.indice = 0          # próximo byte a copiar, de 0 a 159
         self.atraso = 0          # M-cycles que faltam para a cópia começar
 
+        # Qual dos dois barramentos a cópia ocupa, e o byte que está passando
+        # por ele agora. Ver `conflito` mais abaixo.
+        self.na_vram = False
+        self.valor = 0xFF
+
     # ------------------------------------------------------------------
     def escrever(self, val):
         """
@@ -81,6 +86,10 @@ class DMA:
             if self.atraso == 0:
                 self.ativo = True
                 self.indice = 0
+                # A origem só é "fixada" quando a cópia engata de fato. Uma
+                # cópia reiniciada continua ocupando o barramento ANTIGO durante
+                # o atraso da nova — é o que `oam_dma_restart` confere.
+                self.na_vram = 0x80 <= self.origem <= 0x9F
             return
 
         if not self.ativo:
@@ -89,8 +98,10 @@ class DMA:
         # A leitura passa por `ler_para_dma`, que ignora os bloqueios de VRAM e
         # de OAM. Seria absurdo o DMA bloquear a si mesmo.
         end = (self.origem << 8) | self.indice
+        v = self.bus.ler_para_dma(end)
+        self.valor = v
         ppu = self.bus.ppu
-        ppu.oam[self.indice] = self.bus.ler_para_dma(end)
+        ppu.oam[self.indice] = v
         ppu.oam_mudou = True
 
         self.indice += 1
@@ -98,11 +109,23 @@ class DMA:
             self.ativo = False
 
     # ------------------------------------------------------------------
-    def bloqueia(self, addr):
+    def conflito(self, addr):
         """
-        Este endereço está inacessível para a CPU por causa da cópia?
+        A CPU disputa este endereço com a cópia em andamento?
 
-        Só a HRAM escapa, porque ela é interna ao processador. O registrador IE
-        (FFFF) também, por estar dentro da mesma faixa.
+        O console não tem UM barramento, tem dois: o da VRAM (8000-9FFF) e o
+        externo (ROM, RAM do cartucho e WRAM). A cópia ocupa só aquele de onde
+        está lendo. Copiando da WRAM, a CPU lê a VRAM normalmente; copiando da
+        VRAM, a CPU lê a ROM e a WRAM normalmente.
+
+        Quando há disputa, a CPU não lê 0xFF: ela lê o byte que o DMA acabou de
+        pôr no barramento, porque os dois estão olhando para os mesmos fios. A
+        OAM é o destino da cópia e fica inacessível de qualquer jeito.
+
+        As ROMs de temporização da Mooneye (`jp_timing`, `call_timing` e cia.)
+        dependem exatamente dessa distinção: copiam da VRAM e rodam código na
+        WRAM enquanto a cópia acontece.
         """
-        return self.ativo and not (0xFF80 <= addr <= 0xFFFE)
+        if addr < 0x8000 or addr >= 0xA000:
+            return not self.na_vram
+        return self.na_vram
