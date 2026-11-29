@@ -30,7 +30,7 @@ o bit de cima.
 Parece complicação gratuita e não é: assim o chip lê os dois bytes de uma vez e
 extrai os oito pixels em paralelo, um bit de cada byte por vez.
 
-A função `linha_de_tile` faz essa desmontagem, e o resultado fica em cache
+A tabela `TILE`, em `fifo.py`, faz essa desmontagem, e o resultado fica em cache
 porque os mesmos tiles reaparecem o tempo todo.
 
 
@@ -92,125 +92,122 @@ jogo faz suas atualizações gráficas.
     154 linhas x 456 dots = 70.224 dots por quadro ≈ 59,7 quadros por segundo
 """
 
-LARGURA = 160
-ALTURA = 144
 
-DOTS_POR_LINHA = 456
-LINHAS_TOTAIS = 154          # 144 visíveis + 10 de V-Blank
-DOTS_MODO2 = 80
-DOTS_MODO3_BASE = 172        # o mínimo; a duração real varia (ver _duracao_modo3)
-
-# Em que dot a varredura recomeça quando o vídeo é ligado. Ver `PPU._ligar`.
-DOTS_AO_LIGAR = 4
-
-IRQ_VBLANK = 0x01
-IRQ_STAT = 0x02
-
-# Os quatro tons da DMG em RGB, do mais claro para o mais escuro. O verde não é
-# licença poética: a tela original era um LCD sobre fundo verde-oliva.
-PALETA_DMG = (0xE0F8D0, 0x88C070, 0x346856, 0x081820)
-
-
-# ----------------------------------------------------------------------
-# Tabelas e caches
-# ----------------------------------------------------------------------
-#
-# As três estruturas abaixo existem por velocidade, e valem a pena pelo mesmo
-# motivo: um jogo desenha os MESMOS tiles milhares de vezes por segundo. Calcular
-# tudo de novo a cada vez é trabalho jogado fora.
-
-def _tabela_de_traducao(paleta):
-    """
-    Transforma um registrador de paleta numa tabela de 256 posições.
-
-    Uma paleta é um byte que diz qual tom cada uma das quatro cores vira: dois
-    bits por cor. O jogo mexe nisso para fazer flashes, escurecer a tela e
-    animar água — trocar a paleta recolore tudo instantaneamente, sem tocar num
-    único pixel da memória.
-
-    A tabela permite aplicar a paleta em 8 pixels de uma vez com
-    `bytes.translate()`, que roda em C. Traduzir pixel a pixel em Python seria
-    umas vinte vezes mais lento.
-    """
-    t = bytearray(256)
-    for cor in range(4):
-        t[cor] = (paleta >> (cor * 2)) & 0x03
-    return bytes(t)
-
-
-# Uma tabela pronta para cada um dos 256 valores possíveis de paleta.
-TRADUCAO = tuple(_tabela_de_traducao(p) for p in range(256))
-
-# Linhas de tile já desmontadas: os dois bytes entrelaçados viram 8 índices de
-# cor. A chave junta os dois bytes num inteiro só.
-_CACHE_LINHA = {}
-
-# A mesma coisa, já invertida, para sprites espelhados na horizontal.
-_CACHE_LINHA_ESPELHADA = {}
-
-
-def linha_de_tile(b0, b1):
-    """
-    Desmonta os dois bytes de uma linha de tile nos 8 índices de cor.
-
-    A conta faz o que o desenho do topo do arquivo mostra: para cada uma das 8
-    posições, pega o bit correspondente de cada byte e os junta, com o bit de
-    `b1` valendo 2 e o de `b0` valendo 1.
-
-    O `7 - i` existe porque o pixel mais à esquerda é o bit MAIS ALTO do byte —
-    a ordem de leitura na tela é a inversa da numeração dos bits.
-    """
-    chave = (b1 << 8) | b0
-    linha = _CACHE_LINHA.get(chave)
-    if linha is None:
-        linha = bytes((((b1 >> (7 - i)) & 1) << 1) | ((b0 >> (7 - i)) & 1)
-                      for i in range(8))
-        _CACHE_LINHA[chave] = linha
-    return linha
-
-
-def linha_de_tile_espelhada(b0, b1):
-    """A mesma linha, invertida — para sprites virados na horizontal."""
-    chave = (b1 << 8) | b0
-    linha = _CACHE_LINHA_ESPELHADA.get(chave)
-    if linha is None:
-        linha = linha_de_tile(b0, b1)[::-1]
-        _CACHE_LINHA_ESPELHADA[chave] = linha
-    return linha
-
+from .fifo import Linha, sprites_da_linha, TILE, TILE_ESPELHADO, TRADUCAO
 
 # Linhas de tile com a paleta JÁ aplicada, prontas para copiar no framebuffer.
 # A chave junta paleta e padrão num único inteiro: usar uma tupla como chave
 # alocaria um objeto por consulta, que é justamente o que este cache evita.
+#
+# Ele nasceu de um problema medido, não de suposição. Sem ele, cada tile
+# desenhado alocava dois objetos: a fatia da linha e o resultado do
+# `translate()`. São vinte tiles por linha, 144 linhas por quadro, 60 quadros
+# por segundo — mais de trezentos mil objetos por segundo indo para o coletor de
+# lixo, que os devolvia na forma de engasgos no meio do jogo.
 _CACHE_TRADUZIDA = {}
 _LIMITE_DO_CACHE = 1 << 16
 
 
 def linha_traduzida(chave, paleta):
-    """
-    Os 8 pixels de um tile, desmontados e paletizados.
-
-    Este cache nasceu de um problema medido, não de suposição. Sem ele, cada
-    tile desenhado alocava dois objetos: a fatia da linha e o resultado do
-    `translate()`. São vinte tiles por linha, 144 linhas por quadro, 60 quadros
-    por segundo — mais de trezentos mil objetos por segundo indo para o coletor
-    de lixo, que os devolvia na forma de engasgos de dezenas de milissegundos no
-    meio do jogo.
-
-    Com o cache, o caso comum — um tile alinhado à grade — não aloca nada.
-
-    O limite de tamanho protege contra um jogo que troque de paleta a cada
-    linha: sem ele, o cache cresceria sem parar guardando combinações que nunca
-    mais se repetem.
-    """
+    """Os 8 pixels de um tile, desmontados e paletizados."""
     k = (paleta << 16) | chave
     linha = _CACHE_TRADUZIDA.get(k)
     if linha is None:
         if len(_CACHE_TRADUZIDA) > _LIMITE_DO_CACHE:
             _CACHE_TRADUZIDA.clear()
-        linha = linha_de_tile(chave & 0xFF, chave >> 8).translate(TRADUCAO[paleta])
+        linha = TILE[chave].translate(TRADUCAO[paleta])
         _CACHE_TRADUZIDA[k] = linha
     return linha
+
+
+# Em que dot a busca de sprites está em cada fileira da OAM, para o bug de
+# corrupção. A busca lê uma entrada a cada 2 dots, começando 4 dots antes do
+# início da linha; uma fileira são 2 entradas. Calibrado contra as ROMs
+# `oam_bug` da Blargg. Ver `_fileira_varrida`.
+DESLOC_OAM_BUG = 4
+
+# A duração do modo 3 por configuração da linha. Ver `PPU._duracao`.
+_DURACAO = {}
+
+# Com a janela começando antes do pixel 7 (WX < 7), a imagem depende de
+# detalhes da fila de pixels que o atalho não reproduz: essas linhas vão para o
+# motor. O limite foi achado pelo teste diferencial de `tests/test_fifo.py` — o
+# atalho erra a partir de WX = 5 — e tem uma folga de segurança.
+LIMITE_WX = 7
+
+LARGURA = 160
+ALTURA = 144
+
+DOTS_POR_LINHA = 456
+LINHAS_TOTAIS = 154          # 144 visíveis + 10 de V-Blank
+DOTS_MODO2 = 80               # a busca de sprites: dots 0 a 79
+
+# Onde a varredura está quando a ROM de boot entrega o controle ao jogo: na
+# última linha do V-Blank (a 153, que já lê LY = 0), no dot 395. É o estado que
+# o DocBoy usa ao pular a ROM de boot, medido contra hardware.
+LINHA_POS_BOOT = 153
+DOT_POS_BOOT = 394
+
+# Em que dot a varredura recomeça quando o vídeo é ligado. Ver `PPU._ligar`.
+DOTS_AO_LIGAR = 2
+
+# Quantos dots antes da LEITURA acontece uma ESCRITA da CPU.
+#
+# Dentro de um M-cycle, a CPU lê no último dos 4 dots e escreve no segundo. O
+# `tick4` avança o vídeo os 4 dots e só então a CPU age — o que está certo para
+# a leitura, mas faz a escrita enxergar 2 dots de futuro. Toda escrita que
+# depende do instante (registradores no meio do desenho, travas de VRAM e OAM,
+# STAT, LYC) é tratada como tendo acontecido 2 dots antes.
+# [mooneye/lcdon_write_timing]
+FASE_ESCRITA = 2
+
+IRQ_VBLANK = 0x01
+IRQ_STAT = 0x02
+
+# Quantos dots depois da borda o pedido de interrupção do STAT fica visível.
+ATRASO_IRQ_STAT = 2
+
+# Os quatro tons da DMG em RGB, do mais claro para o mais escuro. O verde não é
+# licença poética: a tela original era um LCD sobre fundo verde-oliva.
+PALETA_DMG = (0xE0F8D0, 0x88C070, 0x346856, 0x081820)
+
+# Os momentos de uma linha em que algo muda. Cada número é o dot DEPOIS do qual
+# a mudança vale — a PPU os alcança comparando com o seu contador de dots.
+#
+# A linha "começa" no dot 0, mas a passagem de uma linha à outra é espalhada
+# pelos últimos dots da anterior: o LY muda no 453, o modo 2 aparece no STAT no
+# 454, e a interrupção do modo 2 sai já no 452. Ver `_processar_evento`.
+E_MODO3 = 3              # dot 78: o STAT mostra o modo 3; o desenho começa
+E_PIXELS = 4             # dot 79: idem, na primeira linha depois de ligar
+E_HBLANK = 5             # fim do modo 3 (varia)
+E_HBLANK_L0_A = 6        # primeira linha depois de ligar: libera os barramentos
+E_HBLANK_L0_B = 7        # ... e só então mostra o modo 0
+E_IRQ_OAM = 8            # dot 452: a interrupção do modo 2 da próxima linha
+E_LY = 9                 # dot 453: o LY avança
+E_LYC = 10               # dot 454: a comparação LY=LYC volta; modo 2 no STAT
+E_LINHA = 11             # dot 455: a linha acabou
+E_153_LY0 = 12           # linha 153, dot 1: o LY já lê 0
+E_153_LYC_OFF = 13       # linha 153, dot 2
+E_153_LYC_ON = 14        # linha 153, dot 6
+E_153_FIM = 15           # linha 153, dot 453: prepara o quadro seguinte
+E_QUADRO = 16            # linha 153, dot 455: começa o quadro seguinte
+
+# O dot de cada evento fixo. O E_HBLANK é calculado linha a linha.
+DOT_DO_EVENTO = {
+    E_MODO3: 78, E_PIXELS: 79,
+    E_IRQ_OAM: 452, E_LY: 453, E_LYC: 454, E_LINHA: 455,
+    E_153_LY0: 1, E_153_LYC_OFF: 2, E_153_LYC_ON: 6, E_153_FIM: 453,
+    E_QUADRO: 455,
+}
+
+# O mesmo, já como o dot a partir do qual o evento vale (o dot seguinte).
+_LIMITE_FIXO = {ev: d + 1 for ev, d in DOT_DO_EVENTO.items()}
+
+# Os registradores de vídeo cuja escrita no meio do modo 3 muda a imagem.
+REGS_DO_DESENHO = frozenset((0xFF40, 0xFF42, 0xFF43, 0xFF47, 0xFF48, 0xFF49,
+                             0xFF4A, 0xFF4B))
+
+SEM_EVENTO = 1 << 30
 
 
 class PPU:
@@ -222,7 +219,7 @@ class PPU:
 
         # --- Registradores, todos em FF40-FF4B ---
         self.lcdc = 0x91     # o painel de controle: liga/desliga cada camada
-        self.stat = 0x00     # estado atual e quais eventos geram interrupção
+        self.stat = 0x00     # os 4 bits de "quais eventos interrompem" (3-6)
         self.scy = 0         # rolagem vertical do fundo
         self.scx = 0         # rolagem horizontal do fundo
         self.ly = 0          # linha sendo desenhada agora (0 a 153)
@@ -233,25 +230,73 @@ class PPU:
         self.wy = 0          # posição vertical da janela
         self.wx = 0          # posição horizontal da janela (com 7 somados)
 
-        # --- Estado interno ---
-        self.dot = 0                       # posição dentro da linha (0 a 455)
+        # --- A varredura ---
+        # `dot` conta quantos dots desta linha já passaram (0 a 455). O resto
+        # do console só olha para ele através dos eventos.
+        self.dot = 0
+        # Há DOIS modos, e quase sempre são iguais. `modo` é o que o jogo lê no
+        # STAT; `modo_int` é o que a PPU está fazendo de fato, e é o que decide
+        # as interrupções. Eles divergem em três situações curtas, todas
+        # medidas em hardware: a primeira linha depois de ligar o vídeo, o fim
+        # do V-Blank e a duração de um DMA.
         self.modo = 2
-        self.fim_modo3 = DOTS_MODO2 + DOTS_MODO3_BASE
+        self.modo_int = 2
 
-        # Em vez de conferir a cada passo em que modo estamos, a PPU calcula
-        # com antecedência o dot do PRÓXIMO evento. O caminho comum vira uma
-        # soma e uma comparação. Ver `step`.
-        self.proximo_evento = DOTS_MODO2
+        # O próximo evento da linha, e o dot em que ele acontece. O `tick4` da
+        # máquina compara só o segundo — ver `step`.
+        self.evento = E_MODO3
+        self.lim = DOT_DO_EVENTO[E_MODO3] + 1
+        self.proximo_evento = self.lim
+        self.dot_hblank = 251
+        # Uma interrupção de STAT que já foi decidida mas sai 1 dot depois, e o
+        # dot "de agora" para quem decide — o do evento, ou o de uma escrita.
+        self.irq_em = SEM_EVENTO
+        self.agora = 0
+        # Pedidos de interrupção que a CPU em HALT só verá no M-cycle seguinte.
+        self.adiado = 0
+        self.adiado_em = SEM_EVENTO
 
-        # A janela tem um contador de linhas próprio, que só anda nas linhas em
-        # que ela aparece. Não dá para usar o LY: se a janela começa na linha
-        # 100, ela precisa desenhar a partir da sua PRÓPRIA primeira linha.
-        self.linha_janela = 0
-        self.janela_ativa_na_linha = False
+        # Os dois barramentos de vídeo, do ponto de vista da CPU. As trocas
+        # recentes ficam guardadas, porque uma escrita da CPU enxerga o estado
+        # de 2 dots atrás (ver FASE_ESCRITA).
+        self.vram_travada = False
+        self.oam_travada = True
+        self.hist_vram = []
+        self.hist_oam = []
+        # A tabela linha -> sprites, refeita quando a OAM muda.
+        self.oam_mudou = True
+        self._tab_alto = -1
+        self._tab_sprites = None
 
-        # Estado anterior da linha de interrupção do STAT. Guardar isso é o que
-        # implementa o "STAT blocking" — ver `_atualizar_stat`.
+        # A comparação LY = LYC. Ela usa a sua própria cópia do LY (`ly_cmp`),
+        # porque na linha 153 o LY vira 0 alguns dots antes de a comparação
+        # perceber, e fica DESLIGADA por alguns dots em cada troca de linha.
+        self.ly_cmp = 0
+        self.lyc_ligada = True
+
+        # O estado do sinal combinado de interrupção do STAT no dot anterior.
+        # Guardar isso é o que implementa o "STAT blocking" — ver `_atualizar_stat`.
         self.linha_stat = False
+        # O bit LY=LYC do STAT congela quando o vídeo é desligado.
+        self.lyc_flag = False
+
+        # A primeira linha depois de ligar o vídeo é diferente das outras.
+        self.linha0_ao_ligar = False
+
+        # --- A janela ---
+        # `janela_no_quadro` fica verdadeiro, até o fim do quadro, assim que em
+        # algum dot a janela estiver ligada com LY == WY. Só depois disso ela
+        # pode aparecer — o WY não é conferido de novo.
+        self.janela_no_quadro = False
+        # O contador de linhas da janela. Começa em 255 a cada quadro e anda a
+        # cada vez que a janela dispara; o primeiro disparo o leva a 0.
+        self.wly = 0xFF
+
+        # --- O modo 3 da linha atual ---
+        self.em_modo3 = False
+        self.regs_modo3 = None
+        self.sprites_modo3 = None
+        self.escritas_modo3 = []
 
         self.ligado = True
         self.frame_pronto = False
@@ -269,8 +314,6 @@ class PPU:
         # necessários para a prioridade dos sprites, que compara com "cor 0" —
         # e a cor 0 depois da paleta pode ser qualquer tom.
         self._cor_bg_linha = bytearray(LARGURA)
-
-        self._sprites_linha = []
 
     # ==================================================================
     # Passagem do tempo
@@ -292,221 +335,578 @@ class PPU:
             self._processar_evento()
 
     def _processar_evento(self):
-        """Chegou a hora marcada: descobre o que acontece e marca a próxima."""
-        if self.dot >= DOTS_POR_LINHA:
-            self.dot -= DOTS_POR_LINHA
-            self._proxima_linha()
-        elif self.modo == 2:
-            self._entrar_modo3()
-        elif self.modo == 3:
-            # A linha inteira é desenhada de uma vez, no fim do modo 3. O
-            # hardware a empurra pixel a pixel ao longo do modo, mas o resultado
-            # visível é o mesmo — e ninguém consegue observar a diferença,
-            # porque a CPU está bloqueada da memória de vídeo justamente aqui.
-            self._desenhar_linha()
-            self._mudar_modo(0)
-            self.proximo_evento = DOTS_POR_LINHA
+        """
+        Executa, em ordem, tudo o que estava marcado até o dot atual.
+
+        Num M-cycle cabem 4 dots, e às vezes mais de um evento: na virada de
+        linha, o 452, o 453, o 454 e o 455 caem quase sempre no mesmo M-cycle.
+        Eles são processados um por um, na ordem, e é isso que faz as bordas do
+        sinal de interrupção saírem certas — um sinal que cai no 453 e sobe no
+        454 é uma borda de subida, e gera interrupção, mesmo que a CPU nunca
+        consiga observar o instante em que ele esteve baixo.
+        """
+        while True:
+            limite = self.lim
+            if self.adiado_em <= self.dot:
+                # Um pedido que a CPU em HALT só enxerga um M-cycle depois.
+                self.bus.if_ |= self.adiado
+                self.adiado = 0
+                self.adiado_em = SEM_EVENTO
+            elif self.irq_em <= limite and self.irq_em <= self.dot:
+                # Uma interrupção de STAT decidida antes, saindo agora.
+                self._levantar(IRQ_STAT, self.irq_em - 1)
+                self.irq_em = SEM_EVENTO
+            elif limite <= self.dot:
+                self.agora = limite - 1
+                self._executar(self.evento)
+            else:
+                break
+        self._reprogramar()
+
+    def _reprogramar(self):
+        """Recalcula o dot do próximo evento, de qualquer tipo."""
+        p = self.lim
+        if self.irq_em < p:
+            p = self.irq_em
+        if self.adiado_em < p:
+            p = self.adiado_em
+        self.proximo_evento = p
+
+    def _levantar(self, bit, tick):
+        """
+        Pede uma interrupção à CPU, gerada pela PPU no dot `tick`.
+
+        O pedido nem sempre é visto no mesmo instante. A CPU confere os pedidos
+        a cada dot, mas, se estiver em HALT, um pedido que chegue no segundo ou
+        no terceiro dot do M-cycle só a acorda um M-cycle depois — o circuito
+        que a tira do HALT é mais lento que o que interrompe uma instrução. As
+        ROMs `intr_2_*` da Mooneye esperam a interrupção do modo 2 em HALT e
+        medem exatamente essa diferença. [DocBoy, tabela INTERRUPTS_TIMINGS]
+        """
+        if tick >= self.dot - 2 and self.bus.cpu.halted:
+            self.adiado |= bit
+            self.adiado_em = self.dot + 1
         else:
-            self.proximo_evento = DOTS_POR_LINHA
-        self._atualizar_stat()
+            self.bus.if_ |= bit
 
-    def _proxima_linha(self):
-        """Terminou uma linha. Decide o que vem depois."""
-        self.ly += 1
+    def proximo_evento_linha(self):
+        """O dot a partir do qual o próximo evento da linha vale."""
+        ev = self.evento
+        if ev == E_HBLANK:
+            return self.dot_hblank + 1
+        if ev == E_HBLANK_L0_A:
+            return self.dot_hblank + 2
+        if ev == E_HBLANK_L0_B:
+            return self.dot_hblank + 3
+        return DOT_DO_EVENTO[ev] + 1
 
-        if self.ly == ALTURA:
-            # A linha 144 é a primeira invisível: o quadro acabou de ficar
-            # pronto. É aqui que a interrupção de V-Blank sai, e é ela que
-            # acorda o jogo para atualizar os gráficos.
-            self._mudar_modo(1)
-            self.bus.if_ |= IRQ_VBLANK
-            self.frame_pronto = True
-            self.proximo_evento = DOTS_POR_LINHA
-        elif self.ly >= LINHAS_TOTAIS:
-            # Fim das 154 linhas: volta ao topo da tela.
+    def _agendar(self, evento):
+        """Marca o próximo evento da linha e guarda o dot em que ele vale."""
+        self.evento = evento
+        lim = _LIMITE_FIXO.get(evento)
+        self.lim = lim if lim is not None else self.proximo_evento_linha()
+
+    def _executar(self, ev):
+        """
+        Um evento da linha.
+
+        Os ramos estão na ordem de frequência — os seis de toda linha visível
+        primeiro —, porque esta cadeia de `if` roda quase mil vezes por quadro.
+        """
+        if ev == E_MODO3:
+            # O STAT mostra o modo 3 um dot antes de a transferência começar.
+            self._modo(3)
+            if self.linha0_ao_ligar:
+                self._agendar(E_PIXELS)
+                return
+            # Numa linha normal, os barramentos já estavam travados desde o
+            # dot 77, com a OAM livre por um instante nos dots 75 e 76. Até
+            # aqui isso foi calculado na hora de cada acesso (ver
+            # `_trava_no_modo2`); daqui em diante vale o estado guardado, e o
+            # histórico serve às escritas que chegam atrasadas.
+            base = self.bus.cycles - self.dot
+            self.hist_oam = [(base + 75, True), (base + 77, False)]
+            self.hist_vram = [(base + 77, False)]
+            self.oam_travada = True
+            self.vram_travada = True
+            self._iniciar_modo3()
+            self._agendar(E_HBLANK)
+
+        elif ev == E_HBLANK:
+            self.em_modo3 = False
+            if self.linha0_ao_ligar:
+                # Na primeira linha depois de ligar o vídeo, o modo 0 só aparece
+                # 2 dots depois do fim do desenho.
+                self._agendar(E_HBLANK_L0_A)
+                return
+            self._entrar_hblank()
+
+        elif ev == E_IRQ_OAM:
+            # A interrupção do modo 2 da PRÓXIMA linha é decidida aqui, ainda no
+            # H-Blank, e não junto com os outros eventos do STAT.
+            self._irq_modo2(ultima=self.ly == ALTURA - 1)
+            self._agendar(E_LY)
+
+        elif ev == E_LY:
+            if self.ly < ALTURA - 1:
+                self._travar(True, self.vram_travada)
+            self.ly += 1
+            # A comparação LY=LYC fica desligada por um dot enquanto o LY muda.
+            self.lyc_ligada = False
+            self._janela_armar()
+            self._atualizar_stat()
+            self._agendar(E_LYC)
+
+        elif ev == E_LYC:
+            self.lyc_ligada = True
+            self.ly_cmp = self.ly
+            if self.ly < ALTURA:
+                self._modo(2)
+            elif self.ly == ALTURA:
+                self._modo(1)
+            self._atualizar_stat()
+            self._agendar(E_LINHA)
+
+        elif ev == E_LINHA:
+            if self.ly == ALTURA:
+                # A linha 144 é a primeira invisível: o quadro está pronto. É
+                # daqui que sai a interrupção de V-Blank, e é ela que acorda o
+                # jogo para atualizar os gráficos.
+                self._levantar(IRQ_VBLANK, self.agora)
+                self.frame_pronto = True
+            self._virar_linha()
+            if self.ly < ALTURA:
+                self._agendar(E_MODO3)
+            elif self.ly == LINHAS_TOTAIS - 1:
+                self._agendar(E_153_LY0)
+            else:
+                self._agendar(E_LY)
+
+        elif ev == E_PIXELS:
+            self._travar(True, True)
+            self._iniciar_modo3()
+            self._agendar(E_HBLANK)
+
+        elif ev == E_HBLANK_L0_A:
+            self._travar(False, False)
+            self._agendar(E_HBLANK_L0_B)
+
+        elif ev == E_HBLANK_L0_B:
+            self.linha0_ao_ligar = False
+            self._entrar_hblank()
+
+        elif ev == E_153_LY0:
+            # A linha 153 é a mais curta das esquisitices: o LY volta a 0 logo
+            # no começo dela, e a tela passa uma linha inteira do V-Blank
+            # dizendo que está na linha 0.
             self.ly = 0
-            self.linha_janela = 0
-            self._mudar_modo(2)
-            self.proximo_evento = DOTS_MODO2
-        elif self.ly < ALTURA:
-            self._mudar_modo(2)
-            self.proximo_evento = DOTS_MODO2
-        else:
-            self.proximo_evento = DOTS_POR_LINHA    # ainda no V-Blank
+            self._janela_armar()
+            self._agendar(E_153_LYC_OFF)
 
-    def _entrar_modo3(self):
-        """Fim da busca de sprites; começa o desenho."""
-        self._buscar_sprites()
-        self.fim_modo3 = DOTS_MODO2 + self._duracao_modo3()
-        self._mudar_modo(3)
-        self.proximo_evento = self.fim_modo3
+        elif ev == E_153_LYC_OFF:
+            self.lyc_ligada = False
+            self._atualizar_stat()
+            self._agendar(E_153_LYC_ON)
 
-    def _duracao_modo3(self):
-        """
-        Quanto tempo o desenho desta linha vai levar.
+        elif ev == E_153_LYC_ON:
+            self.lyc_ligada = True
+            self.ly_cmp = 0
+            self._atualizar_stat()
+            self._agendar(E_153_FIM)
 
-        O modo 3 não tem duração fixa, e o tempo que ele toma a mais sai do
-        H-Blank seguinte — a linha inteira continua com 456 dots. Três coisas o
-        alongam:
+        elif ev == E_153_FIM:
+            # O V-Blank acaba internamente aqui, mas por 3 dots o STAT mostra
+            # modo 0 em vez de 1 ou 2.
+            self._travar(True, self.vram_travada)
+            self.modo_int = 2
+            self.modo = 0
+            self._atualizar_stat()
+            self._agendar(E_QUADRO)
 
-        ROLAGEM FINA. Quando SCX não é múltiplo de 8, a linha começa no meio de
-        um tile, e os primeiros pixels precisam ser buscados e descartados. Cada
-        pixel descartado custa um dot.
+        elif ev == E_QUADRO:
+            # Quadro novo.
+            self._virar_linha()
+            self.janela_no_quadro = False
+            self.wly = 0xFF
+            self._janela_armar()
+            self.modo = 2
+            self._irq_modo2(ultima=False)
+            self._agendar(E_MODO3)
 
-        JANELA. Ligá-la no meio da linha obriga a PPU a esvaziar a fila de
-        pixels do fundo e recomeçar, o que custa 6 dots.
+    def _virar_linha(self):
+        """O contador de dots volta a 0; o que estava agendado acompanha."""
+        self.dot -= DOTS_POR_LINHA
+        self.agora -= DOTS_POR_LINHA
+        if self.irq_em != SEM_EVENTO:
+            self.irq_em -= DOTS_POR_LINHA
+        if self.adiado_em != SEM_EVENTO:
+            self.adiado_em -= DOTS_POR_LINHA
 
-        SPRITES. Cada sprite na linha custa de 6 a 11 dots, conforme o
-        alinhamento dele com a grade de tiles.
-
-        Isso importa porque jogos usam a interrupção de H-Blank para efeitos que
-        mudam o cenário no meio da tela. Se o emulador erra o instante em que o
-        modo 3 termina, o efeito sai na altura errada.
-        """
-        dur = DOTS_MODO3_BASE + (self.scx & 7)
-
-        if (self.lcdc & 0x20) and self.wy <= self.ly and self.wx <= 166:
-            dur += 6
-
-        for _, sx, _, _ in self._sprites_linha:
-            # Aproximação, mas fiel ao formato: sprites alinhados à grade custam
-            # menos do que sprites no meio de um tile.
-            dur += 11 - min(5, (sx + self.scx) & 7)
-
-        return dur
+    def _entrar_hblank(self):
+        self._travar(False, False)
+        self._modo(0)
+        self._atualizar_stat()
+        self._agendar(E_IRQ_OAM)
 
     # ==================================================================
     # STAT e interrupções
     # ==================================================================
-    def _mudar_modo(self, modo):
-        """Troca o modo, mantendo os bits de configuração do STAT intactos."""
+    def _modo(self, modo):
+        """Troca o modo — o que o STAT mostra e o que a PPU está fazendo."""
         self.modo = modo
-        self.stat = (self.stat & 0xFC) | modo
+        self.modo_int = modo
 
-    def _atualizar_stat(self):
+    def _mudar_modo(self, modo):
         """
-        Decide se a interrupção de STAT deve sair agora.
+        Força um modo e as travas que vão com ele.
+
+        Não é usado pela varredura, que trava e destrava os barramentos nos dots
+        exatos em que o hardware o faz. Existe para os testes que examinam o
+        bloqueio de memória isoladamente.
+        """
+        self._modo(modo)
+        self.oam_travada = modo >= 2
+        self.vram_travada = modo == 3
+        self.hist_oam = []
+        self.hist_vram = []
+
+    def posicionar(self, ly):
+        """
+        Leva a varredura ao dot 0 de uma linha visível, como se tivesse chegado
+        lá sozinha. Para testes e depuração.
+        """
+        self.ly = self.ly_cmp = ly
+        self.dot = 0
+        self.lyc_ligada = True
+        self.linha0_ao_ligar = False
+        self.em_modo3 = False
+        self.irq_em = SEM_EVENTO
+        self.adiado = 0
+        self.adiado_em = SEM_EVENTO
+        self._mudar_modo(2)
+        self._agendar(E_MODO3)
+        self._reprogramar()
+
+    def _travar(self, oam, vram):
+        """Muda as travas dos barramentos, guardando quando foi."""
+        t = self.bus.cycles - self.dot + self.agora
+        if oam != self.oam_travada:
+            self.hist_oam.append((t, self.oam_travada))
+            if len(self.hist_oam) > 4:
+                del self.hist_oam[0]
+            self.oam_travada = oam
+        if vram != self.vram_travada:
+            self.hist_vram.append((t, self.vram_travada))
+            if len(self.hist_vram) > 4:
+                del self.hist_vram[0]
+            self.vram_travada = vram
+
+    def _travada_na_escrita(self, hist, atual):
+        """
+        A trava como estava no instante de uma escrita da CPU.
+
+        A escrita acontece 2 dots antes do fim do M-cycle; uma troca de trava
+        nesses 2 dots ainda não valia para ela.
+        """
+        limite = self.bus.cycles - FASE_ESCRITA
+        if not hist or hist[-1][0] < limite:
+            return atual
+        for t, antes in hist:
+            if t >= limite:
+                return antes
+        return atual
+
+    def _lyc_igual(self):
+        return self.lyc_ligada and self.lyc == self.ly_cmp
+
+    def _sinal_stat(self, enables=None):
+        """
+        O sinal combinado de interrupção do STAT, neste instante.
 
         O STAT permite ao jogo pedir aviso em quatro situações: entrada em cada
         um dos três modos, e chegada a uma linha específica (LY == LYC). A
         segunda é a mais usada — é com ela que se muda a paleta ou a rolagem no
         meio da tela, criando efeitos que o hardware sozinho não faria.
 
-        O detalhe que dá nome a um bug famoso é o seguinte: as quatro fontes não
-        são independentes. Elas são combinadas num OU, e a interrupção só sai na
-        BORDA DE SUBIDA desse sinal combinado — quando ele passa de desligado
-        para ligado.
+        As fontes não são independentes: são combinadas num OU, e a interrupção
+        só sai na BORDA DE SUBIDA do sinal combinado. Se duas fontes ficam
+        ativas ao mesmo tempo, sai UMA interrupção só; e se uma fonte já
+        mantinha o sinal ligado, a segunda não gera nada. Isso se chama "STAT
+        blocking", e jogos dependem dele.
 
-        A consequência é que, se duas fontes ficam ativas ao mesmo tempo, sai UMA
-        interrupção só. E se uma fonte já estava mantendo o sinal ligado, a
-        segunda não gera nada. Isso se chama "STAT blocking", e jogos dependem
-        dele: sem o bloqueio, alguns recebem interrupções demais e piscam.
-
-        É o mesmo mecanismo de detecção de borda do timer, e pela mesma razão —
-        é assim que se detecta uma mudança em vez de um estado.
+        Dois detalhes do DMG: a fonte do modo 2 não entra aqui — ela é avaliada
+        só na troca de linha, em `_irq_modo2` —, e no V-Blank tanto o bit do
+        modo 1 quanto o do modo 2 ligam o sinal.
         """
-        coincide = self.ly == self.lyc
-        if coincide:
-            self.stat |= 0x04
+        s = self.stat if enables is None else enables
+        if (s & 0x40) and self._lyc_igual():
+            return True
+        m = self.modo_int
+        if m == 0:
+            return bool(s & 0x08)
+        if m == 1:
+            return bool(s & 0x30)
+        return False
+
+    def _atualizar_stat(self):
+        """
+        Reavalia o sinal e agenda a interrupção numa borda de subida.
+
+        É o mesmo que `_sinal_stat`, escrito por extenso: roda várias vezes por
+        linha, e o caso mais comum — nenhuma fonte ligada — sai na primeira
+        comparação.
+        """
+        s = self.stat
+        if not s & 0x78:
+            self.linha_stat = False
+            return
+        if s & 0x40 and self.lyc_ligada and self.lyc == self.ly_cmp:
+            sinal = True
         else:
-            self.stat &= ~0x04
+            m = self.modo_int
+            sinal = bool((m == 0 and s & 0x08) or (m == 1 and s & 0x30))
+        if sinal and not self.linha_stat:
+            self._pedir_irq_stat()
+        self.linha_stat = sinal
 
-        linha = ((self.stat & 0x40) and coincide) or \
-                ((self.stat & 0x20) and self.modo == 2) or \
-                ((self.stat & 0x10) and self.modo == 1) or \
-                ((self.stat & 0x08) and self.modo == 0)
-        linha = bool(linha)
+    def _pedir_irq_stat(self):
+        """
+        Agenda a interrupção de STAT para o dot seguinte ao atual.
 
-        if linha and not self.linha_stat:
-            self.bus.if_ |= IRQ_STAT
-        self.linha_stat = linha
+        No chip, o pedido sai 1 dot depois da borda que o causou. Quase sempre
+        isso cai no mesmo M-cycle e não faz diferença; quando a borda acontece
+        no último dot de um M-cycle, a CPU só fica sabendo no seguinte.
+        """
+        quando = self.agora + ATRASO_IRQ_STAT
+        if quando <= self.dot:
+            self._levantar(IRQ_STAT, quando - 1)
+        elif quando < self.irq_em:
+            self.irq_em = quando
+
+    def _irq_modo2(self, ultima):
+        """
+        A interrupção do modo 2, decidida no fim da linha anterior.
+
+        Ela não segue a regra de borda do resto do STAT. É avaliada uma vez só,
+        na troca de linha, e sai na hora. O que vem depois é a parte estranha,
+        medida em hardware e sem explicação elegante: o estado guardado do sinal
+        só é atualizado se a comparação LY=LYC for valer para a PRÓXIMA linha.
+        [daid/ppu_scanline_bgp]
+        """
+        lyc_int = self.stat & 0x40
+        irq = bool(self.stat & 0x20) or bool(lyc_int and self.lyc_ligada
+                                              and self.lyc == self.ly_cmp)
+        if irq and not self.linha_stat:
+            self._levantar(IRQ_STAT, self.agora)
+        if not ultima and lyc_int and self.lyc == ((self.ly_cmp + 1) & 0xFF):
+            self.linha_stat = irq
+
+    def _janela_armar(self):
+        if not self.janela_no_quadro and (self.lcdc & 0x20) and self.ly == self.wy:
+            self.janela_no_quadro = True
 
     # ==================================================================
-    # Busca de sprites (modo 2)
+    # Modo 3
     # ==================================================================
-    def _buscar_sprites(self):
+    def _iniciar_modo3(self):
         """
-        Percorre os 40 sprites e separa os que cruzam a linha atual.
+        Começa o desenho da linha — e já o termina.
 
-        O `break` no décimo não é otimização: é o limite do hardware. A PPU tem
-        espaço para exatamente 10 sprites por linha, e o décimo primeiro é
-        ignorado — daí os personagens piscando em jogos com muita coisa na tela.
+        A linha é desenhada aqui, de uma vez. Isso é possível porque, a partir
+        deste instante, nada que a CPU faça pode mudar a imagem... a não ser
+        escrever num registrador de vídeo. Se isso acontecer, `escrever_reg`
+        manda desenhar a linha de novo pelo motor exato de `fifo.py`, agora
+        sabendo em qual dot a escrita chegou.
 
-        Como a varredura é feita na ordem da tabela, quem chega primeiro fica.
-        Um jogo pode escolher quem tem prioridade só pela posição na OAM.
+        Há dois caminhos para a mesma resposta:
+
+        O MOTOR (`fifo.Linha`) imita a PPU dot a dot. É a fonte da verdade, e é
+        ele que passa nas ROMs da Mealybug. Mas é caro: em Python, simular cada
+        dot de cada linha custaria mais do que o quadro inteiro tem de tempo.
+
+        O ATALHO (`_desenhar_rapido`) desenha tile a tile, como um emulador
+        comum. Numa linha sem escritas no meio do desenho, a imagem que ele
+        produz é idêntica à do motor — `tests/test_fifo.py` confere isso com
+        milhares de linhas aleatórias. O que o atalho não sabe calcular é QUANTO
+        o desenho dura; isso vem de `_duracao`, que pergunta ao próprio motor e
+        guarda a resposta.
+
+        O atalho fica de fora em dois casos raros, em que a imagem depende de
+        detalhes da fila de pixels: a janela começando nos 8 primeiros pixels
+        (WX < 8), e a janela armada mas fora desta linha — situação em que o
+        hardware às vezes insere um pixel a mais (ver `fifo.Linha._empurrar`).
         """
-        self._sprites_linha = []
-        if not (self.lcdc & 0x02):       # sprites desligados no LCDC
+        self.em_modo3 = True
+        self.regs_modo3 = (self.lcdc, self.scx, self.scy, self.bgp, self.obp0,
+                           self.obp1, self.wx, self.wy, self.janela_no_quadro,
+                           self.wly)
+        if self.linha0_ao_ligar:
+            # A primeira linha depois de ligar não procura sprites.
+            sprites = {}
+        else:
+            sprites = self._sprites_da_linha()
+        self.sprites_modo3 = sprites
+        self.escritas_modo3 = []
+
+        lcdc = self.lcdc
+        wx = self.wx
+        armada = self.janela_no_quadro
+        janela = bool(armada and (lcdc & 0x20) and wx <= 166)
+        com_sprites = bool(lcdc & 0x02 and sprites)
+
+        # O defeito do pixel 0 (ver `fifo.Linha._empurrar`): com a janela
+        # armada mas fora desta linha, se o buscador empurrar um tile justo com
+        # LX == WX, entra um pixel de cor 0 e o resto da linha anda 1 pixel. Sem
+        # sprites, os empurrões caem sempre nas colunas 7 - SCX%8 + 8n, então dá
+        # para saber de antemão; com sprites, só o motor sabe.
+        defeito = -1
+        if armada and not janela and wx <= 166:
+            if com_sprites:
+                self._rodar_linha()
+                return
+            if (wx + self.scx) & 7 == 7:
+                if wx < 7:
+                    self._rodar_linha()
+                    return
+                defeito = wx - 7
+        if janela and wx < LIMITE_WX:
+            self._rodar_linha()
             return
 
-        altura = 16 if (self.lcdc & 0x04) else 8
-        ly = self.ly
-        oam = self.oam
+        if com_sprites:
+            colunas = []
+            for x, lista in sprites.items():
+                colunas.extend([x] * len(lista))
+            colunas.sort()
+            colunas = tuple(colunas)
+        else:
+            colunas = ()
+        chave = (self.scx & 7, lcdc & 0x22, wx if janela else 255, colunas,
+                 wx if armada and not janela else 255)
+        fim = _DURACAO.get(chave)
+        if fim is None:
+            fim = self._duracao(chave)
+        self.dot_hblank = fim
 
-        for i in range(0, 160, 4):       # 4 bytes por sprite
-            sy = oam[i] - 16             # desfaz o deslocamento do formato
-            if not (sy <= ly < sy + altura):
-                continue
-            sx = oam[i + 1] - 8
-            self._sprites_linha.append((sy, sx, oam[i + 2], oam[i + 3]))
-            if len(self._sprites_linha) == 10:
-                break
+        if janela:
+            # O contador de linhas da janela anda a cada linha em que ela
+            # aparece — mesmo quando o desenho é pulado.
+            self.wly = (self.wly + 1) & 0xFF
+        if self.renderizar:
+            self._desenhar_rapido(janela, sprites, defeito)
 
-    # ==================================================================
-    # Desenho da linha
-    # ==================================================================
-    def _janela_aparece_nesta_linha(self):
+    def _sprites_da_linha(self):
         """
-        A janela está visível nesta linha?
+        Os sprites desta linha — o mesmo que `fifo.sprites_da_linha`, mais rápido.
 
-        A janela é uma segunda camada, que não rola junto com o fundo. Serve
-        para painéis fixos: a barra de vida no topo, a caixa de diálogo embaixo.
-        Ela sempre aparece por cima do fundo e começa sempre do seu próprio
-        canto superior esquerdo.
-
-        Esta pergunta está numa função separada porque o contador
-        `linha_janela` depende dela — e precisa continuar andando mesmo quando o
-        desenho é pulado, senão a janela sai deslocada quando a renderização
-        voltar.
+        Procurar, em cada uma das 144 linhas, quais dos 40 sprites a cruzam são
+        5.760 comparações por quadro. Mas a tabela de sprites quase nunca muda no
+        meio do quadro: os jogos a atualizam de uma vez, por DMA, no V-Blank.
+        Então a busca é feita ao contrário e uma vez só — cada sprite se anota
+        nas linhas que ocupa — e refeita apenas quando a OAM ou o tamanho dos
+        sprites mudar.
         """
-        return ((self.lcdc & 0x21) == 0x21           # fundo e janela ligados
-                and self.wy <= self.ly
-                and self.wx <= 166
-                and (self.wx - 7) < LARGURA)
+        alto = self.lcdc & 0x04
+        if self.oam_mudou or alto != self._tab_alto:
+            self._tab_alto = alto
+            self.oam_mudou = False
+            altura = 16 if alto else 8
+            tab = [[] for _ in range(ALTURA)]
+            oam = self.oam
+            for i in range(40):
+                y = oam[i << 2]
+                sy = y - 16
+                ini = sy if sy > 0 else 0
+                fim = sy + altura if sy + altura < ALTURA else ALTURA
+                if ini >= fim:
+                    continue
+                item = (i, y, oam[(i << 2) + 1])
+                for ly in range(ini, fim):
+                    linha = tab[ly]
+                    if len(linha) < 10:      # o limite de 10 por linha
+                        linha.append(item)
+            self._tab_sprites = tab
+        linha = self._tab_sprites[self.ly]
+        if not linha:
+            return {}
+        por_coluna = {}
+        for i, y, x in linha:
+            if x < 168:
+                if x in por_coluna:
+                    por_coluna[x].append((i, y))
+                else:
+                    por_coluna[x] = [(i, y)]
+        return por_coluna
 
-    def _desenhar_linha(self):
-        """Monta uma linha da imagem: primeiro o fundo, depois os sprites."""
-        if not self.renderizar:
-            # Pular o desenho não muda NADA do estado emulado: a CPU, os tempos
-            # e as interrupções seguem idênticos, e o jogo não tem como
-            # perceber. A única coisa que não pode ser pulada é o contador da
-            # janela, que é estado real da PPU e afeta os quadros seguintes.
-            if self._janela_aparece_nesta_linha():
-                self.linha_janela += 1
-            return
+    def _duracao(self, chave):
+        """
+        Quanto dura o modo 3 numa linha com esta configuração.
 
+        A duração só depende de quatro coisas: a rolagem fina, se sprites e
+        janela estão ligados, a coluna em que a janela começa e as colunas dos
+        sprites. Nem o conteúdo dos tiles, nem as paletas, nem a linha da tela
+        importam. Por isso a resposta do motor pode ser guardada e reaproveitada:
+        num jogo, as mesmas combinações se repetem linha após linha, quadro após
+        quadro, e o motor quase nunca precisa rodar.
+        """
+        scx_fino, bits, wx, colunas, wx_armada = chave
+        lcdc = 0x81 | bits
+        sprites = {}
+        for i, x in enumerate(colunas):
+            sprites.setdefault(x, []).append((i, 16))
+        r = self.regs_modo3
+        if wx != 255:
+            wx_motor, armada = wx, True
+        elif wx_armada != 255:
+            wx_motor, armada = wx_armada, True
+        else:
+            wx_motor, armada = 0, False
+        # WY = 1 com LY = 0: a janela não se arma sozinha durante a simulação.
+        self.regs_modo3 = (lcdc, scx_fino, 0, 0, 0, 0, wx_motor, 1, armada, 0xFF)
+        try:
+            linha = Linha(self, sprites, [], None, 0)
+            linha.ly = 0
+            fim = linha.rodar()
+        finally:
+            self.regs_modo3 = r
+        if len(_DURACAO) > 4096:
+            _DURACAO.clear()
+        _DURACAO[chave] = fim
+        return fim
+
+    def _desenhar_rapido(self, janela, sprites, defeito=-1):
+        """
+        Desenha a linha tile a tile, sem a fila de pixels.
+
+        Trabalhar por tile, e não por pixel, é o que torna isto rápido: o laço
+        fica oito vezes mais curto, e a paleta é aplicada nos 8 pixels de uma
+        vez com `bytes.translate`, que roda em C.
+        """
         base = self.ly * LARGURA
-
-        if self.lcdc & 0x01:
-            self._desenhar_fundo(base)
+        lcdc = self.lcdc
+        fb = self.framebuffer
+        cores_bg = self._cor_bg_linha
+        if lcdc & 0x01:
+            self._desenhar_fundo(base, janela)
         else:
-            # Com o bit 0 do LCDC desligado, o fundo e a janela somem, e no seu
-            # lugar fica a cor 0 da paleta.
-            for x in range(LARGURA):
-                self._cor_bg_linha[x] = 0
-                self.framebuffer[base + x] = self.bgp & 0x03
+            # Com o bit 0 do LCDC desligado, fundo e janela somem: a linha fica
+            # branca — o tom 0, e não a cor 0 da paleta.
+            fb[base:base + LARGURA] = bytes(LARGURA)
+            cores_bg[:] = bytes(LARGURA)
+        if defeito >= 0:
+            # O pixel 0 inserido pelo defeito da janela, e tudo à direita dele
+            # um pixel adiante. O último pixel do fundo sai da tela.
+            p = defeito
+            fb[base + p + 1:base + LARGURA] = fb[base + p:base + LARGURA - 1]
+            fb[base + p] = (self.bgp & 3) if lcdc & 0x01 else 0
+            cores_bg[p + 1:] = cores_bg[p:LARGURA - 1]
+            cores_bg[p] = 0
+        if lcdc & 0x02 and sprites:
+            self._desenhar_sprites(base, sprites)
 
-        if self.lcdc & 0x02:
-            self._desenhar_sprites(base)
-
-    def _desenhar_fundo(self, base):
+    def _desenhar_fundo(self, base, janela):
         """
-        Desenha o fundo e a janela desta linha, um TILE de cada vez.
-
-        Trabalhar por tile, e não por pixel, é o que a PPU real faz: ela busca
-        um tile, desmonta os 8 pixels e empurra todos para a fila de uma vez.
-        Aqui a vantagem é a mesma — o laço fica oito vezes mais curto, e a
-        paleta pode ser aplicada no bloco inteiro com `translate()`.
+        O fundo e a janela desta linha.
 
         O trecho é o mais quente do emulador depois do `tick4`, e por isso está
         escrito com as variáveis puxadas para locais e sem chamadas de função no
@@ -521,32 +921,21 @@ class PPU:
         # Onde os tiles estão guardados. O LCDC escolhe entre dois esquemas de
         # endereçamento, e a diferença é o tipo do índice: no modo 0x8000 ele é
         # um número comum de 0 a 255; no modo 0x8800 ele é COM SINAL, de -128 a
-        # 127, contado a partir de 0x9000. Ter dois esquemas permite que fundo e
-        # sprites usem catálogos parcialmente diferentes.
+        # 127, contado a partir de 0x9000.
         modo_8000 = (self.lcdc & 0x10) != 0
-
-        # E onde está o mapa. São dois, e o LCDC escolhe qual vale para o fundo
-        # e qual vale para a janela — trocar de mapa permite montar a tela
-        # seguinte enquanto a atual ainda aparece.
         mapa_bg = 0x1C00 if (self.lcdc & 0x08) else 0x1800
         mapa_jn = 0x1C00 if (self.lcdc & 0x40) else 0x1800
 
-        janela = (self.lcdc & 0x20) != 0 and self.wy <= self.ly and self.wx <= 166
         # O WX tem 7 somados por causa de como o hardware conta: WX=7 é a
-        # margem esquerda da tela, e valores menores empurram a janela para fora.
+        # margem esquerda da tela.
         wx_inicio = self.wx - 7
-        fim_bg = LARGURA
-        if janela and wx_inicio < LARGURA:
-            fim_bg = wx_inicio if wx_inicio > 0 else 0
+        fim_bg = wx_inicio if janela else LARGURA
 
         # ---------------- Fundo ----------------
         # `& 0xFF` faz a grade dar a volta: passar do fim do mapa retorna ao
         # começo, e o cenário se repete sem custo nenhum.
         y = (self.ly + self.scy) & 0xFF
-        # `y >> 3` é a linha de TILES (dividir por 8); `<< 5` multiplica por 32,
-        # que é a largura do mapa em tiles.
         base_mapa = mapa_bg + ((y >> 3) << 5)
-        # Dentro do tile, cada linha ocupa 2 bytes.
         deslocamento = (y & 7) << 1
 
         x = 0
@@ -557,7 +946,7 @@ class PPU:
             b0 = vram[end + deslocamento]
             b1 = vram[end + deslocamento + 1]
             chave = (b1 << 8) | b0
-            linha = _CACHE_LINHA.get(chave) or linha_de_tile(b0, b1)
+            linha = TILE[chave]
 
             # Quantos pixels deste tile entram na tela. Só o primeiro e o último
             # da linha costumam ficar cortados, por causa da rolagem fina.
@@ -567,8 +956,6 @@ class PPU:
                 quantos = fim_bg - x
 
             if dentro == 0 and quantos == 8:
-                # Tile inteiro e alinhado à grade — o caso comum, e o único que
-                # não aloca nada: as duas linhas abaixo são cópias de bloco.
                 cores_bg[x:x + 8] = linha
                 fb[base + x:base + x + 8] = linha_traduzida(chave, bgp)
             else:
@@ -580,108 +967,158 @@ class PPU:
             col = (col + quantos) & 0xFF
 
         # ---------------- Janela ----------------
-        if not janela or fim_bg >= LARGURA:
+        if not janela:
             return
-
         # A janela não usa SCX nem SCY: ela sempre começa do seu próprio canto
         # superior esquerdo, e por isso tem contador de linha próprio.
-        y = self.linha_janela
+        y = self.wly
         base_mapa = mapa_jn + ((y >> 3) << 5)
         deslocamento = (y & 7) << 1
 
         x = fim_bg
-        col = fim_bg - wx_inicio
+        col = 0
         while x < LARGURA:
             n = vram[base_mapa + ((col >> 3) & 31)]
             end = (n << 4) if modo_8000 else 0x1000 + ((n ^ 0x80) - 0x80) * 16
             b0 = vram[end + deslocamento]
             b1 = vram[end + deslocamento + 1]
             chave = (b1 << 8) | b0
-            linha = _CACHE_LINHA.get(chave) or linha_de_tile(b0, b1)
-
-            dentro = col & 7
-            quantos = 8 - dentro
-            if x + quantos > LARGURA:
-                quantos = LARGURA - x
-
-            if dentro == 0 and quantos == 8:
-                cores_bg[x:x + 8] = linha
+            quantos = 8 if x + 8 <= LARGURA else LARGURA - x
+            if quantos == 8:
+                cores_bg[x:x + 8] = TILE[chave]
                 fb[base + x:base + x + 8] = linha_traduzida(chave, bgp)
             else:
-                pedaco = linha[dentro:dentro + quantos]
+                pedaco = TILE[chave][:quantos]
                 cores_bg[x:x + quantos] = pedaco
                 fb[base + x:base + x + quantos] = pedaco.translate(traducao)
-
             x += quantos
-            col += quantos
+            col += 8
 
-        # O contador só avança nas linhas em que a janela apareceu de fato.
-        self.linha_janela += 1
-
-    def _desenhar_sprites(self, base):
+    def _desenhar_sprites(self, base, sprites):
         """
-        Desenha os sprites desta linha por cima do fundo.
+        Os sprites desta linha, por cima do fundo.
 
         Duas regras decidem o que fica visível quando as coisas se sobrepõem.
 
         ENTRE SPRITES, na DMG, ganha o de menor X; havendo empate, o que vier
         antes na tabela. Como aqui o desenho é por sobrescrita, a lista é
-        percorrida do MENOS para o MAIS prioritário — X maior primeiro — e o
-        vencedor acaba pintando por último.
+        percorrida do MENOS para o MAIS prioritário, e o vencedor pinta por
+        último.
 
         ENTRE SPRITE E FUNDO, o bit 7 dos atributos decide. Ligado, o sprite
         passa a ficar ATRÁS de qualquer pixel de fundo que não seja da cor 0. É
         assim que um personagem some atrás de um arbusto.
         """
         vram = self.vram
+        oam = self.oam
         fb = self.framebuffer
         cores_bg = self._cor_bg_linha
-        altura = 16 if (self.lcdc & 0x04) else 8
+        alto = self.lcdc & 0x04
+        mascara = 15 if alto else 7
+        bg_ligado = self.lcdc & 0x01
 
-        # A ordenação usa tuplas de números negativos em vez de `key=lambda`:
-        # comparar tuplas roda em C, enquanto o lambda seria chamado a cada
-        # comparação. Os sinais invertem a ordem sem precisar de `reverse`.
-        sprites = self._sprites_linha
-        ordem = sorted((-s[1], -i) for i, s in enumerate(sprites))
-
-        for menos_sx, menos_i in ordem:
-            sy, sx, tile, flags = sprites[-menos_i]
-            if sx <= -8 or sx >= LARGURA:
-                continue                            # inteiramente fora da tela
-
-            linha = self.ly - sy
+        # Do MAIS para o menos prioritário: X menor primeiro; no empate, o de
+        # índice menor na OAM. Cada pixel fica com o primeiro sprite opaco que o
+        # reivindicar — exatamente como a fila de sprites do hardware, que só
+        # guarda o pixel vencedor. Isso importa num caso: se o vencedor está
+        # "atrás do fundo" e o fundo ali não é cor 0, aparece o FUNDO, mesmo que
+        # um sprite de menor prioridade esteja por baixo.
+        ordem = sorted((x, num, y) for x, lista in sprites.items()
+                       for num, y in lista)
+        ocupado = bytearray(LARGURA)
+        for ox, num, oy in ordem:
+            sx = ox - 8
+            if sx >= LARGURA:
+                continue
+            n = num << 2
+            tile = oam[n + 2]
+            flags = oam[n + 3]
+            linha = (self.ly - ((oy - 16) & 0xFF)) & mascara
             if flags & 0x40:                        # espelhado na vertical
-                linha = altura - 1 - linha
-
-            # Em modo 8x16 o sprite ocupa dois tiles seguidos, e o bit 0 do
-            # número é ignorado — daí o `& 0xFE`, que arredonda para o par.
-            n = tile & 0xFE if altura == 16 else tile
-            end_tile = (n << 4) + (linha << 1)
-
-            if flags & 0x20:                        # espelhado na horizontal
-                pixels = linha_de_tile_espelhada(vram[end_tile], vram[end_tile + 1])
-            else:
-                pixels = linha_de_tile(vram[end_tile], vram[end_tile + 1])
+                linha ^= mascara
+            # Em modo 8x16 o bit 0 do número é ignorado.
+            if alto:
+                tile &= 0xFE
+            end_tile = (tile << 4) + (linha << 1)
+            chave = (vram[end_tile + 1] << 8) | vram[end_tile]
+            if not chave:
+                continue                            # tile vazio: transparente
+            pixels = TILE_ESPELHADO[chave] if flags & 0x20 else TILE[chave]
 
             traducao = TRADUCAO[self.obp1 if (flags & 0x10) else self.obp0]
-            atras_do_bg = (flags & 0x80) != 0
+            atras_do_bg = bg_ligado and (flags & 0x80)
 
-            # A faixa visível é recortada ANTES do laço, para não testar a borda
-            # da tela oito vezes por sprite.
             ini = 0 if sx >= 0 else -sx
             fim = 8 if sx + 8 <= LARGURA else LARGURA - sx
-
             for px in range(ini, fim):
                 cor = pixels[px]
                 if cor == 0:
-                    # Nos sprites a cor 0 não é uma cor: é transparência. Por
-                    # isso um sprite só consegue mostrar três tons, e por isso
-                    # a paleta de sprite tem o primeiro valor sem uso.
+                    # Nos sprites a cor 0 não é uma cor: é transparência.
                     continue
                 x = sx + px
+                if ocupado[x]:
+                    continue
+                ocupado[x] = 1
                 if atras_do_bg and cores_bg[x] != 0:
                     continue
                 fb[base + x] = traducao[cor]
+
+    def _rodar_linha(self):
+        fb = self.framebuffer if self.renderizar else None
+        linha = Linha(self, self.sprites_modo3, self.escritas_modo3, fb,
+                      self.ly * LARGURA)
+        self.dot_hblank = linha.rodar()
+        self.janela_no_quadro = linha.j_quadro
+        self.wly = linha.wly
+
+    def _escrita_no_modo3(self, addr, val):
+        """
+        Uma escrita da CPU num registrador de vídeo, no meio do desenho.
+
+        Registra a escrita no dot em que ela chega e simula a linha de novo.
+        Devolve False se a linha já tiver terminado — aí a escrita é comum.
+        """
+        t = self.dot - FASE_ESCRITA
+        if t > self.dot_hblank:
+            return False
+        if t < 80:
+            t = 80
+        self.escritas_modo3.append((t, addr, val))
+        # Recomeça dos valores do início do modo 3.
+        r = self.regs_modo3
+        self.janela_no_quadro = r[8]
+        self.wly = r[9]
+        self._rodar_linha()
+        self._agendar(self.evento)
+        self._reprogramar()
+        return True
+
+    # Nomes antigos, mantidos para os testes que examinam uma linha isolada.
+    def _buscar_sprites(self):
+        self.sprites_modo3 = sprites_da_linha(self.oam, self.ly, self.lcdc & 0x04)
+
+    def _desenhar_linha(self):
+        """Desenha a linha atual com os registradores de agora."""
+        if self.sprites_modo3 is None or not self.em_modo3:
+            self._buscar_sprites()
+        self.regs_modo3 = (self.lcdc, self.scx, self.scy, self.bgp, self.obp0,
+                           self.obp1, self.wx, self.wy,
+                           self.janela_no_quadro or (
+                               bool(self.lcdc & 0x20) and self.ly == self.wy),
+                           self.wly)
+        self.escritas_modo3 = []
+        self._rodar_linha()
+        self.sprites_modo3 = None
+
+    @property
+    def linha_janela(self):
+        """Quantas linhas da janela já foram desenhadas neste quadro."""
+        return (self.wly + 1) & 0xFF
+
+    @property
+    def fim_modo3(self):
+        """O dot em que o modo 3 desta linha termina."""
+        return self.dot_hblank + 1
 
     # ==================================================================
     # O bug de corrupção da OAM
@@ -711,9 +1148,10 @@ class PPU:
 
     def _fileira_varrida(self):
         """Qual das 20 fileiras a PPU está lendo neste instante, ou None."""
-        if not self.ligado or self.modo != 2:
+        if not self.ligado or self.modo_int != 2 or self.linha0_ao_ligar:
             return None
-        fileira = self.dot >> 2
+        t = self.dot if self.dot < 400 else self.dot - DOTS_POR_LINHA
+        fileira = (t + DESLOC_OAM_BUG) >> 2
         # A fileira 0 não tem antecessora, e todas as fórmulas dependem dela.
         if fileira < 1 or fileira > 19:
             return None
@@ -748,6 +1186,7 @@ class PPU:
         b = self._palavra(anterior)
         c = self._palavra(anterior + 4)
 
+        self.oam_mudou = True
         self._gravar_palavra(atual, ((a ^ c) & (b ^ c)) ^ c)
         self.oam[atual + 2:atual + 8] = self.oam[anterior + 2:anterior + 8]
 
@@ -820,52 +1259,87 @@ class PPU:
     # Acesso da CPU
     # ==================================================================
     #
-    # Os quatro métodos abaixo são a disputa pelo barramento que dá nome ao
-    # capítulo dos modos. Não é proteção de software: são dois chips querendo a
-    # mesma memória, e a PPU ganha.
+    # Os métodos abaixo são a disputa pelo barramento que dá nome ao capítulo
+    # dos modos. Não é proteção de software: são dois chips querendo a mesma
+    # memória, e a PPU ganha.
+
+    def _trava_no_modo2(self, t):
+        """
+        As travas no fim da busca de sprites, vistas por um acesso no dot `t`.
+
+        Devolve (OAM travada, VRAM travada), ou None fora dessa janela. No fim
+        da busca a OAM fica livre por dois dots (75 e 76) e a VRAM trava no 77
+        — mudanças rápidas demais para valer um evento cada; é mais barato
+        calculá-las aqui, nas raras vezes em que a CPU olha.
+        [mooneye/lcdon_timing, mooneye/lcdon_write_timing]
+        """
+        if self.evento != E_MODO3 or self.modo_int != 2 or self.linha0_ao_ligar:
+            return None
+        return (not 75 <= t <= 76), t >= 77
 
     def ler_vram(self, addr):
-        """Durante o modo 3 a PPU está usando a memória; a CPU lê 0xFF."""
-        if self.ligado and self.modo == 3:
-            return 0xFF
+        """Enquanto a PPU usa a memória de vídeo, a CPU lê 0xFF."""
+        if self.ligado:
+            if self.vram_travada:
+                return 0xFF
+            if self.evento == E_MODO3 and self.dot >= 78:
+                janela = self._trava_no_modo2(self.dot - 1)
+                if janela and janela[1]:
+                    return 0xFF
         return self.vram[addr & 0x1FFF]
 
     def escrever_vram(self, addr, val):
-        """Escritas durante o modo 3 são simplesmente descartadas."""
-        if self.ligado and self.modo == 3:
-            return
+        """Escritas com a VRAM ocupada são simplesmente descartadas."""
+        if self.ligado:
+            janela = self._trava_no_modo2(self.dot - FASE_ESCRITA - 1)
+            if janela is not None:
+                if janela[1]:
+                    return
+            elif self._travada_na_escrita(self.hist_vram, self.vram_travada):
+                return
         self.vram[addr & 0x1FFF] = val
 
     def ler_oam(self, addr):
         """
-        A tabela de sprites fica travada nos modos 2 e 3.
+        A tabela de sprites fica travada na busca de sprites e no desenho.
 
-        São dois modos, e não um, porque a PPU usa a OAM já na busca de sprites.
         A cópia automática também tranca — durante o DMA, a OAM é dele.
         """
-        if self.ligado and self.modo >= 2:
-            return 0xFF
+        if self.ligado and self.oam_travada:
+            janela = self._trava_no_modo2(self.dot - 1)
+            if janela is None or janela[0]:
+                return 0xFF
         if self.bus.dma.ativo:
             return 0xFF
         return self.oam[addr & 0xFF]
 
     def escrever_oam(self, addr, val):
-        if self.ligado and self.modo >= 2:
-            return
+        if self.ligado:
+            janela = self._trava_no_modo2(self.dot - FASE_ESCRITA - 1)
+            if janela is not None:
+                if janela[0]:
+                    return
+            elif self._travada_na_escrita(self.hist_oam, self.oam_travada):
+                return
         if self.bus.dma.ativo:
             return
         self.oam[addr & 0xFF] = val
+        self.oam_mudou = True
 
     # --- Registradores ---
     def ler_reg(self, addr):
         if addr == 0xFF40:
             return self.lcdc
         if addr == 0xFF41:
-            # O bit 7 não existe e lê sempre 1. Com o vídeo desligado, os bits
-            # de modo leem 0 — não há modo nenhum em curso.
+            # O bit 7 não existe e lê sempre 1.
             if not self.ligado:
-                return (self.stat & 0xF8) | 0x80
-            return self.stat | 0x80
+                # Com o vídeo desligado não há modo em curso: lê 0.
+                return 0x80 | self.stat | (0x04 if self.lyc_flag else 0)
+            modo = self.modo
+            if modo == 2 and self.bus.dma.ativo:
+                # Durante um DMA, a busca de sprites aparece como modo 0.
+                modo = 0
+            return 0x80 | self.stat | (0x04 if self._lyc_igual() else 0) | modo
         if addr == 0xFF42:
             return self.scy
         if addr == 0xFF43:
@@ -889,6 +1363,11 @@ class PPU:
         return 0xFF
 
     def escrever_reg(self, addr, val):
+        if self.em_modo3 and addr in REGS_DO_DESENHO:
+            # No meio do desenho, a escrita muda a imagem a partir do pixel em
+            # que chegou. O registrador em si muda normalmente logo abaixo.
+            self._escrita_no_modo3(addr, val)
+
         if addr == 0xFF40:
             # O bit 7 do LCDC liga e desliga a tela inteira. Todo jogo desliga
             # em transições, porque com a tela apagada a memória de vídeo fica
@@ -900,11 +1379,24 @@ class PPU:
                 self._desligar()
             elif not estava and self.ligado:
                 self._ligar()
+            elif self.ligado:
+                self._janela_armar()
         elif addr == 0xFF41:
-            # Os 3 bits de baixo do STAT são o estado atual da PPU, e o jogo não
-            # pode escrever neles: são só de leitura.
-            self.stat = (val & 0x78) | (self.stat & 0x07)
-            self._atualizar_stat()
+            # Os 3 bits de baixo do STAT são o estado atual da PPU: só leitura.
+            #
+            # O DMG tem um defeito famoso aqui. Durante 1 dot depois da escrita,
+            # o STAT se comporta como se TODAS as fontes estivessem ligadas — e
+            # se isso criar uma borda de subida, sai uma interrupção que o jogo
+            # não pediu. Acontece em qualquer escrita no STAT durante o H-Blank,
+            # o V-Blank ou com LY = LYC. Jogos como Road Rash dependem disso.
+            if self.ligado:
+                self.agora = self.dot - FASE_ESCRITA
+                if self._sinal_stat(0x78) and not self.linha_stat:
+                    self._pedir_irq_stat()
+            self.stat = val & 0x78
+            if self.ligado:
+                self.linha_stat = self._sinal_stat()
+                self._reprogramar()
         elif addr == 0xFF42:
             self.scy = val
         elif addr == 0xFF43:
@@ -912,10 +1404,13 @@ class PPU:
         elif addr == 0xFF44:
             pass                                    # LY é só de leitura
         elif addr == 0xFF45:
-            # Mudar o LYC pode criar uma coincidência na hora, e isso precisa
-            # ser reavaliado imediatamente — não na próxima linha.
+            # Mudar o LYC pode criar uma coincidência na hora. A comparação o
+            # enxerga com 1 dot de atraso.
             self.lyc = val
-            self._atualizar_stat()
+            if self.ligado:
+                self.agora = self.dot - FASE_ESCRITA + 1
+                self._atualizar_stat()
+                self._reprogramar()
         elif addr == 0xFF47:
             self.bgp = val
         elif addr == 0xFF48:
@@ -924,9 +1419,14 @@ class PPU:
             self.obp1 = val
         elif addr == 0xFF4A:
             self.wy = val
+            if self.ligado:
+                self._janela_armar()
         elif addr == 0xFF4B:
             self.wx = val
 
+    # ==================================================================
+    # Ligar e desligar
+    # ==================================================================
     def _desligar(self):
         """
         Desligar o vídeo zera a varredura e apaga a tela.
@@ -936,33 +1436,76 @@ class PPU:
         quadro nesse estado espera para sempre, e é por isso que
         `Machine.rodar_frame` tem um teto de ciclos.
         """
+        self.lyc_flag = self._lyc_igual()
         self.ly = 0
+        self.ly_cmp = 0
         self.dot = 0
-        self.linha_janela = 0
-        self._mudar_modo(0)
-        self.proximo_evento = DOTS_POR_LINHA
-        self.linha_stat = False
+        self.wly = 0xFF
+        self.janela_no_quadro = False
+        self.modo = 0
+        self.modo_int = 2
+        self.vram_travada = False
+        self.oam_travada = False
+        self.hist_vram = []
+        self.hist_oam = []
+        self.lyc_ligada = True
+        self.em_modo3 = False
+        self.irq_em = SEM_EVENTO
+        if self.adiado:
+            self.bus.if_ |= self.adiado
+        self.adiado = 0
+        self.adiado_em = SEM_EVENTO
+        self.linha0_ao_ligar = True
+        self.proximo_evento = SEM_EVENTO
         self.framebuffer = bytearray(LARGURA * ALTURA)
 
     def _ligar(self):
         """
-        Religar o vídeo, com um detalhe de 4 dots que custa caro errar.
+        Religar o vídeo — e a primeira linha, que é diferente das outras.
 
-        A varredura não recomeça num dot 0 perfeito: a PPU leva um M-cycle para
-        engatar, e a primeira linha sai 4 dots mais curta. A ROM `1-lcd_sync.gb`
-        mede exatamente isso — ela liga o vídeo, espera, e exige que o LY vire 1
-        num ponto específico.
-
-        Sem esse deslocamento de 4, todos os testes de temporização da tabela de
-        sprites saem de fase, porque o modo 2 passa a começar no dot errado.
+        A varredura recomeça do dot 0 da linha 0, mas essa primeira linha não
+        faz a busca de sprites: o STAT mostra modo 0 onde deveria mostrar modo
+        2, a OAM fica livre, e o modo 3 começa no mesmo dot de sempre. Depois do
+        desenho, o modo 0 ainda aparece 2 dots atrasado. A ROM `lcdon_timing`
+        da Mooneye mede cada um desses instantes.
         """
         self.ly = 0
+        self.ly_cmp = 0
         self.dot = DOTS_AO_LIGAR
-        self.linha_janela = 0
-        self._mudar_modo(2)
-        self.proximo_evento = DOTS_MODO2
-        self.linha_stat = False
+        self.modo = 0
+        self.modo_int = 2
+        self.linha0_ao_ligar = True
+        self.lyc_ligada = True
+        self.vram_travada = False
+        self.oam_travada = False
+        self.hist_vram = []
+        self.hist_oam = []
+        self.irq_em = SEM_EVENTO
+        self._agendar(E_MODO3)
+        self._janela_armar()
+        self.agora = self.dot
         self._atualizar_stat()
+        self._reprogramar()
+
+    def estado_pos_boot(self):
+        """Onde a varredura está quando a ROM de boot termina. Ver LINHA_POS_BOOT."""
+        self.ligado = True
+        self.ly = 0
+        self.ly_cmp = 0
+        self.dot = DOT_POS_BOOT
+        self.modo = 1
+        self.modo_int = 1
+        self.lyc_ligada = True
+        self.vram_travada = False
+        self.oam_travada = False
+        self.linha0_ao_ligar = False
+        self.em_modo3 = False
+        self.linha_stat = False
+        self.irq_em = SEM_EVENTO
+        self.janela_no_quadro = False
+        self.wly = 0xFF
+        self._agendar(E_153_FIM)
+        self.proximo_evento = self.proximo_evento_linha()
 
     # ==================================================================
     # Saída

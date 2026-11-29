@@ -39,7 +39,7 @@ anteriores:
 | 4 | `gb/machine.py` | o barramento e o mapa de memória |
 | 5 | `gb/timer.py` | um contador que dispara interrupções |
 | 6 | `gb/interrupts.py` | como um chip interrompe a CPU |
-| 7 | `gb/ppu.py` | o vídeo: tiles, mapas, sprites, modos |
+| 7 | `gb/ppu.py` `gb/fifo.py` | o vídeo: tiles, mapas, sprites, modos — e a fila de pixels |
 | 8 | `gb/dma.py` | a cópia automática de sprites |
 | 9 | `gb/apu.py` | o som: quatro geradores de onda |
 | 10 | `gb/joypad.py` `gb/serial.py` | os botões e o cabo link |
@@ -237,21 +237,31 @@ jeito, com os dois concordando sobre a coisa errada. As ROMs da Blargg foram
 escritas por terceiros e calibradas contra o hardware real. Elas não sabem nada
 sobre este projeto.
 
-**Mooneye Test Suite: 68 de 89 aplicáveis.** Outra suíte de terceiros, mais dura
-que a da Blargg em temporização. Passam inteiros os grupos de MBC2, MBC5, bits
-inexistentes, DAA, interrupções e cópia de sprites; MBC1 e temporizador falham em
-um caso cada. As 21 falhas restantes se concentram em dois lugares: a
-temporização exata dos acessos de instruções de salto (diagnóstico feito, causa
-isolada) e o instante da interrupção de vídeo.
+**Mooneye Test Suite: 74 de 89 aplicáveis.** Outra suíte de terceiros, mais dura
+que a da Blargg em temporização. Passam inteiros os grupos de vídeo (PPU),
+temporizador, MBC2, MBC5, bits inexistentes, DAA, interrupções e cópia de
+sprites; o MBC1 falha em um caso. As falhas restantes se concentram nos nove
+testes de temporização de salto, chamada e retorno, e em três testes do estado
+pós-boot.
 
 **dmg-acid2: passa.** O teste de renderização — uma carinha que só sai certa se
 prioridade de sprites, janela, espelhamento e paletas estiverem todos corretos.
 
-**Mealybug Tearoom: 0 de 24.** Estas comparam a tela pixel a pixel com uma
-captura de hardware real, e mudam registradores de vídeo *no meio* de uma linha.
-Nossa PPU desenha a linha inteira de uma vez, então uma escrita no meio dela não
-tem onde aparecer. Passar aqui exige uma PPU pixel a pixel — reescrita do módulo
-de vídeo, não ajuste. O detalhe está em `levantamento-suites.md`.
+**Mealybug Tearoom: 24 de 24.** Estas comparam a tela pixel a pixel com uma
+captura de hardware real, e mudam registradores de vídeo *no meio* de uma linha:
+paleta, rolagem, janela, tamanho dos sprites, seletor de tiles. Passar nelas
+exige saber em qual dot cada escrita chega e o que a fila de pixels estava
+fazendo naquele dot.
+
+A PPU tem dois caminhos com a mesma resposta. O **motor** (`gb/fifo.py`) imita
+a fila de pixels do chip dot a dot e é a fonte da verdade; ele entra em ação
+quando o jogo escreve num registrador de vídeo durante o desenho. O **atalho**
+(`PPU._desenhar_rapido`) desenha tile a tile nas linhas comuns, e pergunta ao
+motor quanto a linha dura. `tests/test_fifo.py` sorteia milhares de linhas e
+confere que os dois dão a mesma imagem.
+
+Nove destes testes também dependem de algo fora da PPU: eles desenham o "®"
+que a ROM de boot deixa na memória de vídeo. Ver `Machine._vram_pos_boot`.
 
 ### Rodando os testes
 

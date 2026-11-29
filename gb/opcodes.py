@@ -1194,12 +1194,21 @@ def HALT(cpu):
     descrito em detalhe em `CPU.fetch8`. A ROM `halt_bug.gb` existe só para
     verificar se um emulador o reproduz.
     """
-    if cpu.ime:
-        cpu.halted = True
-    elif cpu.bus.ie & cpu.bus.if_ & 0x1F:
+    # O HALT, como toda instrução, termina buscando o opcode seguinte — e é
+    # nesse instante que decide se dorme. Com uma interrupção pendente ele não
+    # dorme, e a busca acontece SEM avançar o PC: é o bug do HALT, que vale com
+    # o IME ligado ou desligado. Com o IME ligado, o pedido é atendido logo em
+    # seguida e o endereço de retorno empilhado é o do próprio HALT — que volta
+    # a executar depois da rotina. É o que acontece no par `EI; HALT` com um
+    # pedido já esperando.
+    #
+    # Dormindo, a busca já foi feita e o PC avançou; `CPU.step` a aproveita ao
+    # acordar.
+    if cpu.bus.ie & cpu.bus.if_ & 0x1F:
         cpu.halt_bug = True       # não dorme, e o próximo fetch não avança o PC
     else:
         cpu.halted = True
+        cpu.reg16[PC] = (cpu.reg16[PC] + 1) & 0xFFFF
 
 
 def STOP(cpu):

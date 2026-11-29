@@ -8,12 +8,13 @@ foto tirada de um Game Boy de verdade.
 O que elas fazem é mudar um registrador de vídeo NO MEIO de uma linha sendo
 desenhada — trocar a paleta, mover a rolagem, ligar a janela, mudar o tamanho dos
 sprites — e conferir exatamente onde, naquela linha, o efeito aparece. Um
-emulador que desenhe a linha inteira de uma vez, como o nosso, só acerta por
-acidente: o resultado correto exige saber em qual pixel a PPU estava quando a
-escrita chegou.
+emulador que desenhe a linha inteira de uma vez só acerta por acidente: o
+resultado correto exige saber em qual pixel a PPU estava quando a escrita
+chegou.
 
 Por isso este é o teto de dificuldade. Emuladores maduros passam em parte delas,
-e não em todas.
+e não em todas. Este passa nas 24 que têm referência de DMG, graças ao motor de
+`gb/fifo.py`, que imita a fila de pixels dot a dot.
 
 
 COMO O VEREDITO FUNCIONA

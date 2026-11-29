@@ -244,7 +244,7 @@ class Machine:
             # sobra dentro dos 8 KB — e é literalmente o que o chip fazia ao
             # não conferir os bits de cima.
             return self.wram[addr & 0x1FFF]
-        if addr < 0xFF00 and self.ppu.ligado and self.ppu.modo == 2:
+        if addr < 0xFF00 and self.ppu.ligado and self.ppu.modo_int == 2:
             # Ler FExx enquanto a PPU varre a tabela de sprites corrompe uma
             # fileira dela. Ver `PPU.corrupcao_oam_leitura`.
             self.ppu.corrupcao_oam_leitura()
@@ -308,13 +308,13 @@ class Machine:
         elif addr < 0xFE00:
             self.wram[addr & 0x1FFF] = val         # eco da WRAM
         elif addr < 0xFEA0:
-            if self.ppu.ligado and self.ppu.modo == 2:
+            if self.ppu.ligado and self.ppu.modo_int == 2:
                 self.ppu.corrupcao_oam_escrita()
             self.ppu.escrever_oam(addr, val)
         elif addr < 0xFF00:
             # Faixa proibida: o valor some, mas a escrita ainda passa pelo
             # barramento da OAM — e corrompe, se a PPU estiver varrendo.
-            if self.ppu.ligado and self.ppu.modo == 2:
+            if self.ppu.ligado and self.ppu.modo_int == 2:
                 self.ppu.corrupcao_oam_escrita()
         elif addr < 0xFF80:
             self.write_io(addr, val)
@@ -434,15 +434,18 @@ class Machine:
         self.timer.tma = 0
 
         # --- Vídeo ---
+        # A ROM de boot termina com a tela ligada, no fim do V-Blank: na linha
+        # 153, que já lê LY = 0. Ver `PPU.estado_pos_boot`.
         self.ppu.lcdc = 0x91        # vídeo ligado, fundo ligado, sprites ligados
-        self.ppu.ligado = True
-        self.ppu.stat = 0x85
+        self.ppu.stat = 0x00        # nenhuma fonte de interrupção ligada
+        self.ppu.estado_pos_boot()
         self.ppu.bgp = 0xFC         # paleta de fundo
         # As paletas de sprite NÃO são inicializadas pela ROM de boot: elas ficam
         # com o que estava na memória. Todo jogo as configura antes de mostrar
         # sprites, e 0xFF é o valor mais comum no hardware.
         self.ppu.obp0 = 0xFF
         self.ppu.obp1 = 0xFF
+        self._vram_pos_boot()
 
         # --- Joypad ---
         # O P1 sai com as duas linhas SELECIONADAS (bits 4 e 5 em zero), o que
@@ -465,6 +468,52 @@ class Machine:
         self.apu.escrever(0xFF14, 0x80)   # dispara o canal 1
         self.apu.escrever(0xFF24, 0x77)   # volume geral no máximo
         self.apu.escrever(0xFF25, 0xF3)   # roteamento dos canais
+
+    # O símbolo ® que a ROM de boot desenha ao lado do logotipo. Ele não vem do
+    # cartucho: está gravado na própria ROM de boot, 8 linhas de 1 byte.
+    MARCA_REGISTRADA = bytes((0x3C, 0x42, 0xB9, 0xA5, 0xB9, 0xA5, 0x42, 0x3C))
+
+    def _vram_pos_boot(self):
+        """
+        Deixa na memória de vídeo o que a ROM de boot deixa: o logotipo.
+
+        A animação do logotipo da Nintendo descendo não é desenhada do nada. A
+        ROM de boot lê o logotipo do CABEÇALHO do cartucho (0x104-0x133), o
+        amplia para o dobro do tamanho e o grava como tiles na VRAM; o ® vem da
+        própria ROM de boot. Quando o jogo começa, tudo isso continua lá — a ROM
+        de boot não limpa a VRAM ao sair.
+
+        Nenhum jogo comercial depende disso, porque todos carregam os próprios
+        gráficos. Mas as ROMs de teste usam: várias da Mealybug desenham o tile
+        0x19 — o ® — sem nunca tê-lo carregado, contando com o que o console
+        deixou ali.
+
+        A ampliação é a do código da ROM de boot: cada bit do logotipo vira dois
+        bits lado a lado, e cada linha é gravada duas vezes. Um byte do cabeçalho
+        vira 4 linhas de tile — 2 para cada metade de 4 bits.
+        """
+        vram = self.ppu.vram
+        rom = self.cart.rom
+        destino = 0x0010                    # tile 1
+        for i in range(0x104, 0x134):
+            byte = rom[i] if i < len(rom) else 0
+            for metade in (byte >> 4, byte & 0x0F):
+                dobrado = 0
+                for b in range(3, -1, -1):
+                    bit = (metade >> b) & 1
+                    dobrado = (dobrado << 2) | (bit << 1) | bit
+                vram[destino] = dobrado     # só o plano de baixo: cor 1
+                vram[destino + 2] = dobrado
+                destino += 4
+        for linha, valor in enumerate(self.MARCA_REGISTRADA):
+            vram[0x0190 + linha * 2] = valor   # tile 0x19
+
+        # O mapa: a primeira metade do logotipo na linha 8, a segunda na 9, e o
+        # ® ao lado da primeira.
+        for i in range(12):
+            vram[0x1904 + i] = 1 + i
+            vram[0x1924 + i] = 13 + i
+        vram[0x1910] = 0x19
 
     # Um quadro inteiro: 154 linhas de 456 dots cada.
     #

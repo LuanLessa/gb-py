@@ -48,6 +48,9 @@ Cada um só depende dos anteriores.
     ppu.py           O vídeo. Monta a imagem linha por linha, do jeito que uma
                      TV de tubo faria.
 
+    fifo.py          O modo 3 por dentro: a fila de pixels, dot a dot. Só
+                     importa para quem muda registradores no meio da linha.
+
     dma.py           Uma cópia de memória que o hardware faz sozinho.
 
     apu.py           O som: quatro canais, cada um com um jeito próprio de

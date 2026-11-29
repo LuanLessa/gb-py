@@ -89,7 +89,9 @@ class DMA:
         # A leitura passa por `ler_para_dma`, que ignora os bloqueios de VRAM e
         # de OAM. Seria absurdo o DMA bloquear a si mesmo.
         end = (self.origem << 8) | self.indice
-        self.bus.ppu.oam[self.indice] = self.bus.ler_para_dma(end)
+        ppu = self.bus.ppu
+        ppu.oam[self.indice] = self.bus.ler_para_dma(end)
+        ppu.oam_mudou = True
 
         self.indice += 1
         if self.indice >= 0xA0:      # 160 bytes copiados: acabou

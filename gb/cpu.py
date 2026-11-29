@@ -346,12 +346,16 @@ class CPU:
         """
         Larga o que estava fazendo e pula para a rotina de tratamento.
 
-        Custa 5 M-cycles (20 T-cycles), e o que acontece em cada um importa:
+        O despacho custa 5 M-cycles, mas o primeiro deles já aconteceu quando
+        este método é chamado: é a busca de um opcode que acabou descartado (ver
+        `step`). Os quatro restantes:
 
-            M1, M2 : dois ciclos internos, em que a CPU "percebe" o pedido
-            M3     : SP--, escreve na pilha o byte ALTO do PC
-            M4     : SP--, escreve o byte BAIXO  ← o IE é lido de novo aqui
-            M5     : ciclo interno; o PC recebe o endereço da rotina
+            M2, M3 : dois ciclos internos — o PC volta para o opcode descartado
+                     e o SP desce
+            M4     : escreve na pilha o byte ALTO do PC
+            M5     : escreve o byte BAIXO  <- o IE é lido de novo aqui
+
+        e a busca seguinte já é a do primeiro opcode da rotina.
 
         A ordem esconde uma esquisitice aproveitável. Como o endereço de retorno
         é empilhado ANTES de o destino ser decidido, uma pilha posicionada em
@@ -362,20 +366,21 @@ class CPU:
         Parece absurdo, e é. Mas o hardware faz isso, e há teste que confere.
         """
         self.ime = False              # atender desliga a chave geral
+        self.ime_pending = False
 
-        self.bus.tick4()      # M1 — ciclo interno
-        self.bus.tick4()      # M2 — ciclo interno
+        self.bus.tick4()      # ciclo interno
+        self.bus.tick4()      # ciclo interno
 
         pc = self.reg16[PC]
         sp = (self.reg16[SP] - 1) & 0xFFFF
-        self.write8(sp, (pc >> 8) & 0xFF)     # M3 — byte alto do retorno
+        self.write8(sp, (pc >> 8) & 0xFF)     # byte alto do retorno
 
         # Só agora o destino é decidido, com o valor ATUAL de IE e IF. Se o
         # empilhamento acima tiver mexido no IE, é este `pendentes` que muda.
         pendentes = self.bus.ie & self.bus.if_ & 0x1F
 
         sp = (sp - 1) & 0xFFFF
-        self.write8(sp, pc & 0xFF)            # M4 — byte baixo do retorno
+        self.write8(sp, pc & 0xFF)            # byte baixo do retorno
         self.reg16[SP] = sp
 
         if pendentes == 0:
@@ -390,8 +395,6 @@ class CPU:
             self.bus.if_ &= ~(1 << bit)       # marca só esta como atendida
             self.reg16[PC] = VETORES[bit]
 
-        self.bus.tick4()      # M5 — ciclo interno
-
     # ------------------------------------------------------------------
     # O laço principal
     # ------------------------------------------------------------------
@@ -403,9 +406,7 @@ class CPU:
         A ordem das verificações não é arbitrária — ela reproduz a ordem em que o
         chip real toma as mesmas decisões.
         """
-        # Um pedido de interrupção existe quando o hardware sinalizou (IF) E o
-        # jogo declarou interesse (IE). Os dois registradores têm 5 bits úteis.
-        pendentes = self.bus.ie & self.bus.if_ & 0x1F
+        bus = self.bus
 
         # --- Sair do HALT ---
         # Detalhe importante e fácil de errar: o HALT termina assim que houver
@@ -414,36 +415,64 @@ class CPU:
         # CPU acorda. Trocar essas duas coisas trava jogos que usam HALT com as
         # interrupções desligadas de propósito.
         if self.halted:
-            if pendentes:
-                self.halted = False
-            else:
-                self.bus.tick4()      # dormindo, mas o tempo passa
+            if not (bus.ie & bus.if_ & 0x1F):
+                bus.tick4()           # dormindo, mas o tempo passa
                 return
+            self.halted = False
+            # O HALT já tinha buscado o opcode seguinte antes de dormir (ver
+            # `HALT` em opcodes.py). Por isso acordar não custa uma busca: ou a
+            # rotina de tratamento começa já, ou a instrução seguinte executa já.
+            if self.ime:
+                self.reg16[PC] = (self.reg16[PC] - 1) & 0xFFFF
+                self.servir_interrupcao()
+                return
+            pc = self.reg16[PC]
+            opc = bus.bus_read((pc - 1) & 0xFFFF)
+            self._executar(opc)
+            return
 
         # --- STOP ---
         if self.stopped:
-            if self.bus.if_ & 0x10:   # bit 4 = joypad, o único que acorda
+            if bus.if_ & 0x10:        # bit 4 = joypad, o único que acorda
                 self.stopped = False
             else:
-                self.bus.tick4()
+                bus.tick4()
                 return
 
+        # --- Buscar ---
+        opc = self.fetch8()
+
         # --- Atender uma interrupção, se houver ---
-        if self.ime and pendentes:
-            self.ime_pending = False
+        # A CPU confere os pedidos DEPOIS de buscar o opcode, e não antes. Se
+        # houver um, o opcode buscado é descartado — o PC volta atrás — e o
+        # M-cycle da busca vira o primeiro do despacho. Parece um detalhe, mas
+        # muda o resultado: um pedido que chega DURANTE a busca ainda pega esta
+        # instrução, em vez de esperar a próxima. Num laço `inc b; jr`, é a
+        # diferença entre contar uma volta a mais ou não, e a ROM
+        # `intr_2_0_timing` da Mooneye mede exatamente isso.
+        if self.ime and bus.ie & bus.if_ & 0x1F:
+            self.reg16[PC] = (self.reg16[PC] - 1) & 0xFFFF
             self.servir_interrupcao()
             return
 
         # --- O atraso do EI ---
-        # A instrução EI marcou `ime_pending` e permitiu que UMA instrução
-        # rodasse antes de a chave ligar de fato. Se o fluxo chegou até aqui,
-        # essa instrução já passou, e agora a chave liga.
+        # A instrução EI marcou `ime_pending`, e a instrução seguinte a ela já
+        # passou pela conferência acima com a chave desligada. A partir daqui a
+        # chave liga, e a PRÓXIMA busca já pode ser interrompida.
         if self.ime_pending:
             self.ime_pending = False
             self.ime = True
 
-        # --- Buscar, decodificar, executar ---
-        opc = self.fetch8()
+        # --- Decodificar e executar ---
+        # (O mesmo que `_executar`, repetido aqui para poupar uma chamada de
+        # método por instrução — este é o laço mais quente do emulador.)
+        if opc == 0xCB:
+            self.opcodeCB[self.fetch8()](self)
+        else:
+            self.opcode[opc](self)
+
+    def _executar(self, opc):
+        """Decodifica e executa um opcode já buscado."""
         if opc == 0xCB:
             # 0xCB não é uma instrução: é um aviso de que a instrução de verdade
             # está no PRÓXIMO byte, e deve ser procurada na segunda tabela.

@@ -33,6 +33,7 @@ UNITARIOS = [
     ("Interrupções",                   "test_interrupts.py"),
     ("Timer",                          "test_timer.py"),
     ("PPU",                            "test_ppu.py"),
+    ("Atalho de desenho x motor",      "test_fifo.py"),
     ("OAM DMA",                        "test_dma.py"),
     ("MBCs",                           "test_mbc.py"),
     ("APU",                            "test_apu.py"),

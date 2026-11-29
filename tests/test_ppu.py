@@ -25,10 +25,7 @@ s = Suite("PPU")
 def maquina():
     m = maquina_de_teste()
     m.bus_write(0xFF40, 0x91)        # LCD ligado, BG ligado
-    m.ppu.ly = 0
-    m.ppu.dot = 0
-    m.ppu._mudar_modo(2)
-    m.ppu.proximo_evento = 80
+    m.ppu.posicionar(0)              # dot 0 da linha 0, no modo 2
     m.if_ = 0
     return m
 
@@ -93,16 +90,39 @@ def teste_scx_alonga_o_modo3():
     """
     m = maquina()
     m.bus_write(0xFF43, 0)
-    m.ppu.dot = 0
-    m.ppu._entrar_modo3()
+    m.ppu._iniciar_modo3()
     sem_scroll = m.ppu.fim_modo3
+    # O STAT mostra o modo 3 a partir do dot 79, um antes da transferência.
+    s.igual(sem_scroll - 79, 172, "sem rolagem, o modo 3 dura 172 dots")
 
     m2 = maquina()
     m2.bus_write(0xFF43, 5)
-    m2.ppu.dot = 0
-    m2.ppu._entrar_modo3()
+    m2.ppu._iniciar_modo3()
     s.igual(m2.ppu.fim_modo3 - sem_scroll, 5,
             "a rolagem fina (SCX & 7) alonga o modo 3 na mesma medida")
+
+
+def teste_sprite_alonga_o_modo3():
+    """
+    Cada sprite na linha custa de 6 a 11 dots a mais de desenho.
+
+    O buscador para o fundo, busca o sprite e só então continua. Quanto custa
+    depende de onde o sprite cai em relação aos tiles do fundo: alinhado, o
+    buscador estava no começo de uma busca e perde menos.
+    """
+    m = maquina()
+    m.bus_write(0xFF40, 0x93)
+    m.ppu._iniciar_modo3()
+    sem_sprite = m.ppu.fim_modo3
+    custos = set()
+    for x in range(8, 16):
+        m = maquina()
+        m.bus_write(0xFF40, 0x93)
+        m.ppu.oam[0:4] = bytes([16, x, 0, 0])
+        m.ppu._iniciar_modo3()
+        custos.add(m.ppu.fim_modo3 - sem_sprite)
+    s.igual((min(custos), max(custos)), (6, 11),
+            "um sprite custa de 6 a 11 dots, conforme o alinhamento")
 
 
 # ----------------------------------------------------------------------
@@ -296,7 +316,7 @@ def teste_limite_de_10_sprites():
         ppu.oam[i * 4 + 3] = 0
     ppu.ly = 0
     ppu._buscar_sprites()
-    s.igual(len(ppu._sprites_linha), 10,
+    s.igual(sum(len(v) for v in ppu.sprites_modo3.values()), 10,
             "a PPU só enxerga 10 sprites por linha")
 
 
