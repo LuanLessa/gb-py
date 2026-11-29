@@ -943,16 +943,6 @@ def _talvez_corromper_oam(cpu, endereco):
         cpu.bus.ppu.corrupcao_oam_escrita()
 
 
-def _corromper_oam_leitura(cpu, endereco):
-    """
-    A variante da corrupção que acontece quando o acesso é de LEITURA.
-    O padrão de embaralhamento é diferente do da escrita — os detalhes de ambos
-    estão em `ppu.py`.
-    """
-    if 0xFE00 <= endereco <= 0xFEFF:
-        cpu.bus.ppu.corrupcao_oam_leitura_incremento()
-
-
 def INC_r16(r16, cpu):
     """
     INC r16 — soma 1 a um par de registradores, sem mexer em flag nenhuma.
@@ -1435,14 +1425,13 @@ def RET(cpu):
     """
     RET — volta de uma sub-rotina.
     Desempilha um endereço e o coloca no PC. O código está escrito à mão em vez de
-    chamar `cpu.pop16()` porque o RET não dispara a corrupção da OAM que o POP
-    dispara — e o `pop16` a dispara.
+    chamar `cpu.pop16()` só para manter à vista a ordem dos M-cycles. Como no
+    POP, as leituras passam pelo barramento — e disparam o bug da OAM se o SP
+    estiver em FExx durante a busca de sprites.
     """
-    # Escrito à mão, e não com cpu.pop16(), porque o RET não dispara a
     low = cpu.read8(cpu.reg16[SP])
     cpu.reg16[SP] = (cpu.reg16[SP] + 1) & 0xFFFF
 
-    # corrupção da OAM que o POP dispara.
     high = cpu.read8(cpu.reg16[SP])
     cpu.reg16[SP] = (cpu.reg16[SP] + 1) & 0xFFFF
     cpu.reg16[PC] = (high << 8) | low
@@ -1634,7 +1623,6 @@ def LD_mHLI_A(cpu):
     """
     register = cpu.reg16[HL]
     cpu.write8(register, cpu.reg8[A])
-    _talvez_corromper_oam(cpu, register)     # o HL++ também mexe no barramento
     cpu.reg16[HL] = (register + 1) & 0xFFFF
 
 
@@ -1647,7 +1635,6 @@ def LD_mHLD_A(cpu):
     """
     register = cpu.reg16[HL]
     cpu.write8(register, cpu.reg8[A])
-    _talvez_corromper_oam(cpu, register)
     cpu.reg16[HL] = (register - 1) & 0xFFFF
 
 
@@ -1659,7 +1646,6 @@ def LD_A_mHLI(cpu):
     """
     register = cpu.reg16[HL]
     cpu.reg8[A] = cpu.read8(register)
-    _corromper_oam_leitura(cpu, register)    # lê e SÓ DEPOIS incrementa
     cpu.reg16[HL] = (register + 1) & 0xFFFF
 
 
@@ -1667,7 +1653,6 @@ def LD_A_mHLD(cpu):
     """LD A, [HL-] — lê para o acumulador e depois recua HL."""
     register = cpu.reg16[HL]
     cpu.reg8[A] = cpu.read8(register)
-    _corromper_oam_leitura(cpu, register)
     cpu.reg16[HL] = (register - 1) & 0xFFFF
 
 
@@ -1800,8 +1785,11 @@ def LD_SP_HL(cpu):
     Serve para trocar de pilha, o que só faz sentido em código de sistema. Custa
     2 M-cycles: o segundo é interno, sem acesso à memória.
     """
-    cpu.reg16[SP] = cpu.reg16[HL]
     cpu.bus.tick4()
+    # O ciclo interno põe HL no barramento — e dispara o bug da OAM se cair
+    # em FExx, como num INC.
+    _talvez_corromper_oam(cpu, cpu.reg16[HL])
+    cpu.reg16[SP] = cpu.reg16[HL]
 
 
 def PUSH_r16(r16, cpu):

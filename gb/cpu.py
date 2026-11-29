@@ -309,12 +309,18 @@ class CPU:
             self.bus.ppu.corrupcao_oam_escrita()
 
     def push16(self, value):
-        """Empilha um valor de 16 bits: primeiro o byte alto, depois o baixo."""
+        """
+        Empilha um valor de 16 bits: primeiro o byte alto, depois o baixo.
+
+        Quem chama já gastou o ciclo interno do decremento do SP; é nele que o
+        SP aparece no barramento e pode disparar o bug da OAM. As duas escritas
+        disparam o seu próprio bug, se caírem em FExx — isso é tratado pelo
+        barramento, como em qualquer escrita.
+        """
         sp = self.reg16[SP]
         self.bug_oam(sp)
         sp = (sp - 1) & 0xFFFF
         self.write8(sp, (value >> 8) & 0xFF)
-        self.bug_oam(sp)
         sp = (sp - 1) & 0xFFFF
         self.write8(sp, value & 0xFF)
         self.reg16[SP] = sp
@@ -323,22 +329,12 @@ class CPU:
         """
         Desempilha um valor de 16 bits.
 
-        Aqui mora um detalhe do bug da OAM que custou várias tentativas para
-        acertar. O POP dispara a corrupção UMA vez só, no M-cycle da primeira
-        leitura, e o endereço que aparece no barramento naquele instante é o JÁ
-        INCREMENTADO (SP+1), não o SP.
-
-        As duas alternativas erradas falham em testes diferentes: disparar nos
-        dois M-cycles faz a ROM `3-non_causes` acusar corrupção onde não deveria
-        haver; usar o SP sem incrementar faz a `2-causes` não detectar a sequência
-        `LD SP,$FDFF : POP BC`, que corrompe de verdade.
+        São duas leituras comuns. Se o SP apontar para FExx durante a busca de
+        sprites, cada leitura dispara o bug da OAM pelo barramento — inclusive
+        no caso `LD SP,$FDFF : POP BC`, em que só a segunda cai na faixa.
         """
         sp = self.reg16[SP]
         low = self.read8(sp)
-
-        if 0xFE00 <= (sp + 1) & 0xFFFF <= 0xFEFF:
-            self.bus.ppu.corrupcao_oam_leitura_incremento()
-
         high = self.read8((sp + 1) & 0xFFFF)
         self.reg16[SP] = (sp + 2) & 0xFFFF
         return (high << 8) | low

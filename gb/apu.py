@@ -492,12 +492,21 @@ class CanalWave(CanalBase):
         """
         Dispara o canal — e pode corromper a wave RAM ao fazê-lo.
 
-        Disparar no instante exato em que o canal está buscando uma amostra
+        Disparar no instante em que o canal está prestes a buscar uma amostra
         embaralha a memória de onda. É o mesmo tipo de defeito do bug da OAM:
         dois acessos simultâneos à mesma memória, e o resultado é o que a
         eletricidade decidir.
+
+        "Prestes a buscar" tem um sentido exato. O canal anda a cada 2 T-cycles,
+        e a escrita no NR34 chega a ele entre duas dessas batidas. A corrupção
+        acontece quando a PRÓXIMA batida faria a busca — no referencial deste
+        arquivo, quando faltam exatamente 2 T-cycles para ela. Uma versão
+        anterior disparava quando a busca tinha ACABADO de acontecer, e copiava
+        o byte já lido em vez do que ia ser lido; acertava a janela de acesso
+        da CPU (testes 09 e 12) mas errava o redisparo.
+        [blargg/dmg_sound/10-wave trigger while on; DocBoy, Apu::update_nr34]
         """
-        if self.habilitado and self.busca_agora:
+        if self.habilitado and self.timer == 2:
             self._corromper_wave()
 
         self.habilitado = True
@@ -509,9 +518,13 @@ class CanalWave(CanalBase):
             self.habilitado = False
 
     def _corromper_wave(self):
-        """O padrão exato do embaralhamento, medido em hardware."""
+        """
+        O padrão exato do embaralhamento, medido em hardware.
+
+        O byte que importa é o da amostra que IA ser buscada — a próxima.
+        """
         wr = self.apu.wave_ram
-        i = self.ultimo_byte_lido
+        i = ((self.pos + 1) >> 1) & 0x0F
         if i < 4:
             # Dentro do primeiro bloco, só o byte lido vaza para a posição 0.
             wr[0] = wr[i]

@@ -244,6 +244,10 @@ class Machine:
             # sobra dentro dos 8 KB — e é literalmente o que o chip fazia ao
             # não conferir os bits de cima.
             return self.wram[addr & 0x1FFF]
+        if addr < 0xFF00 and self.ppu.ligado and self.ppu.modo == 2:
+            # Ler FExx enquanto a PPU varre a tabela de sprites corrompe uma
+            # fileira dela. Ver `PPU.corrupcao_oam_leitura`.
+            self.ppu.corrupcao_oam_leitura()
         if addr < 0xFEA0:
             return self.ppu.ler_oam(addr)
         if addr < 0xFF00:
@@ -304,9 +308,14 @@ class Machine:
         elif addr < 0xFE00:
             self.wram[addr & 0x1FFF] = val         # eco da WRAM
         elif addr < 0xFEA0:
+            if self.ppu.ligado and self.ppu.modo == 2:
+                self.ppu.corrupcao_oam_escrita()
             self.ppu.escrever_oam(addr, val)
         elif addr < 0xFF00:
-            pass                                   # faixa proibida: some
+            # Faixa proibida: o valor some, mas a escrita ainda passa pelo
+            # barramento da OAM — e corrompe, se a PPU estiver varrendo.
+            if self.ppu.ligado and self.ppu.modo == 2:
+                self.ppu.corrupcao_oam_escrita()
         elif addr < 0xFF80:
             self.write_io(addr, val)
         elif addr == 0xFFFF:

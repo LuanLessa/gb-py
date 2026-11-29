@@ -216,7 +216,7 @@ passaram a contar com eles.
 
 **15 suítes de testes, 176 casos, 386 asserções — todas passando.**
 
-**ROMs de teste da Blargg: 36 de 38 aplicáveis.**
+**ROMs de teste da Blargg: 38 de 38 aplicáveis.**
 
 | Suíte | Resultado | O que cobre |
 |---|---|---|
@@ -225,8 +225,8 @@ passaram a contar com eles.
 | `mem_timing` | **3/3** | em qual ciclo exato cada acesso acontece |
 | `mem_timing-2` | **3/3** | idem, versão mais rigorosa |
 | `halt_bug` | **1/1** | o bug do HALT em todas as combinações |
-| `oam_bug` | **7/8** | a corrupção da tabela de sprites |
-| `dmg_sound` | **11/12** | registradores, duração, sweep, envelope, wave RAM |
+| `oam_bug` | **8/8** | a corrupção da tabela de sprites |
+| `dmg_sound` | **12/12** | registradores, duração, sweep, envelope, wave RAM |
 | `cgb_sound` | n/a | exige Game Boy Color |
 | `interrupt_time` | n/a | exige Game Boy Color |
 
@@ -393,26 +393,22 @@ Boy Color — paletas coloridas, HDMA, banco duplo de memória, velocidade dobra
 — não são emulados. ROMs marcadas como exclusivas de Color são recusadas com
 uma explicação, em vez de rodarem produzindo resultado errado em silêncio.
 
-Duas ROMs de teste ainda falham, e nenhuma delas afeta jogos comerciais — são
+Todas as ROMs aplicáveis da Blargg passam. As duas últimas a cair eram
 justamente os comportamentos que os desenvolvedores da época aprenderam a
 evitar:
 
-- **`dmg_sound 10-wave trigger while on`** — a corrupção da memória de onda ao
-  redisparar o canal. A leitura e a escrita durante a reprodução passam com a
-  mesma janela de acesso, então a janela está certa; o que não bate é o efeito
-  do redisparo. Três hipóteses já foram varridas sem sucesso: a condição de
-  disparo, qual byte é copiado e o atraso do timer.
+- **`dmg_sound 10-wave trigger while on`** passou quando o redisparo do canal 3
+  ganhou a regra exata: a corrupção acontece quando a busca da amostra vai
+  ocorrer na PRÓXIMA batida do canal, e o byte copiado é o que ia ser lido. Ver
+  `CanalWave.trigger`.
 
-  Uma medição útil para quem for continuar: o teste faz o primeiro disparo com
-  período de 212 clocks, caindo de 2 em 2, e só depois encurta o período para 4.
-  Ou seja, ele varre o redisparo *através* da fronteira da busca — e nas
-  primeiras iterações o canal sequer chega a buscar uma amostra entre os dois
-  disparos, o que torna "timer igual a 4" e "acabou de buscar" condições
-  **diferentes**, e não equivalentes como parece.
+- **`oam_bug 8-instr_effect`** passou quando a corrupção da OAM deixou de ser
+  disparada por instrução e passou a ser disparada pelo acesso ao barramento,
+  com as fórmulas de leitura do SameBoy, que variam conforme a fileira varrida.
+  Ver `PPU.corrupcao_oam_leitura`.
 
-- **`oam_bug 8-instr_effect`** — o padrão de corrupção do `POP rr`. Qual
-  instrução corrompe e em qual fileira já está certo; falta a fórmula exata
-  desta variante.
+O `oam_bug 7-timing_effect` passa, mas leva mais tempo emulado do que o limite
+padrão de `tests/test_blargg.py`, e por isso aparece lá como "sem veredito".
 
 ---
 

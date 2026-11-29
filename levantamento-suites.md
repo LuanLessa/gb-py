@@ -3,7 +3,10 @@
 Feito em julho de 2026. As ROMs da Blargg já estavam cobertas (36/38); este
 documento cobre o que faltava: a Mooneye, o dmg-acid2 e a Mealybug.
 
-O placar atual, em uma linha: **Blargg 36/38, Mooneye 68/89, dmg-acid2 passa,
+Atualização de novembro de 2026: a Blargg chegou a **38/38** — ver
+"Limitações conhecidas" no README.
+
+O placar de julho, em uma linha: **Blargg 36/38, Mooneye 68/89, dmg-acid2 passa,
 Mealybug 0/24.**
 
 ---

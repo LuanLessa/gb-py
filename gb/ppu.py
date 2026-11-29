@@ -701,8 +701,11 @@ class PPU:
     # `inc hl` sem esperar o V-Blank exibiam sprites piscando ou deformados, e a
     # Nintendo chegou a documentar o problema para os desenvolvedores.
     #
-    # As três variantes abaixo diferem pela fórmula e pelas fileiras envolvidas,
-    # conforme o tipo de acesso que a CPU fez. As fórmulas foram descobertas por
+    # As duas variantes abaixo correspondem aos dois tipos de acesso: a de
+    # ESCRITA (escritas em FExx e ciclos internos que põem um registrador de 16
+    # bits em FExx, como INC, DEC e PUSH) e a de LEITURA (qualquer leitura de
+    # FExx, inclusive as do POP e do RET). Quem as dispara é o barramento, em
+    # `machine.py`, e não as instruções. As fórmulas foram descobertas por
     # engenharia reversa, e não têm explicação elegante: são o que a lógica
     # elétrica produz quando dois sinais disputam a mesma linha.
 
@@ -748,52 +751,70 @@ class PPU:
         self._gravar_palavra(atual, ((a ^ c) & (b ^ c)) ^ c)
         self.oam[atual + 2:atual + 8] = self.oam[anterior + 2:anterior + 8]
 
-    def corrupcao_oam_leitura_incremento(self):
-        """
-        A variante do `pop rr` — leitura, incremento e escrita.
-
-        É a mais complicada das três, e envolve também a fileira de DUAS
-        posições atrás: o ciclo de leitura e o de incremento pegam a tabela em
-        momentos diferentes da varredura, e o resultado carrega traço dos dois.
-
-        Acertar exatamente esta fórmula, e o instante em que ela dispara, foi o
-        que fez a ROM `oam_bug` sair de reprovada para aprovada. Ver o comentário
-        em `CPU.pop16`.
-        """
-        fileira = self._fileira_varrida()
-        if fileira is None or fileira < 2:
-            return
-
-        atual = fileira * 8
-        anterior = atual - 8
-        retrasada = atual - 16
-
-        a = self._palavra(atual)
-        b = self._palavra(anterior)
-        c = self._palavra(anterior + 4)
-        d = self._palavra(retrasada)
-
-        self._gravar_palavra(atual, (b & (a | c | d)) | (a & c & d))
-        self.oam[atual + 2:atual + 8] = self.oam[anterior + 2:anterior + 8]
-
     def corrupcao_oam_leitura(self):
         """
-        A variante das instruções que LEEM de FEXX e só depois avançam o
-        ponteiro, como `ld a,(hl+)`. Aqui a fórmula é `b | (a & c)`.
+        A variante disparada por uma LEITURA de FExx durante a busca de sprites.
+
+        Aqui o padrão depende de QUAL fileira está sendo varrida, e não da
+        instrução que leu. A primeira versão deste emulador tinha uma fórmula
+        por instrução (uma para `ld a,(hl+)`, outra para `pop`) e errava o
+        `POP`. As fórmulas abaixo são as do SameBoy, que as mediu em hardware:
+
+            fileiras 2, 6, 10...   a anterior é recalculada a partir de quatro
+                                   palavras, e copiada duas fileiras para trás
+            fileiras 4, 8, 12...   idem, com variantes por fileira (a 8 é a mais
+                                   estranha), copiando também quatro para trás
+            as ímpares             a fórmula simples, `b | (a & c)`, gravada na
+                                   fileira atual e na anterior
+
+        Em todos os casos a fileira atual termina como cópia da anterior, e a
+        fileira 16 ainda é copiada por cima da fileira 0.
+        [blargg/oam_bug/8-instr_effect]
         """
         fileira = self._fileira_varrida()
         if fileira is None:
             return
+        self.oam_mudou = True
+        oam = self.oam
+        o = fileira * 8
+        w = self._palavra
+        tipo = o & 0x18
 
-        atual = fileira * 8
-        anterior = atual - 8
+        if tipo == 0x10:
+            if o < 0x98:
+                a, b, c, d = w(o - 16), w(o - 8), w(o), w(o - 4)
+                self._gravar_palavra(o - 8, (b & (a | c | d)) | (a & c & d))
+                oam[o - 16:o - 8] = oam[o - 8:o]
+        elif tipo == 0x00:
+            if o < 0x98:
+                if o == 0x40:
+                    # Na fileira 8 entram oito palavras. Alguns DMGs dão
+                    # resultados não determinísticos aqui; o SameBoy (e este
+                    # emulador) imitam os que dão zeros.
+                    c, d, e = w(o - 4), w(o - 6), w(o - 8)
+                    f, g, h = w(o - 14), w(o - 16), w(o - 32)
+                    b = w(o)
+                    v = (e & (h | g | (~d & f & 0xFFFF) | c | b)) | (c & g & h)
+                else:
+                    a, b, c, d, e = w(o), w(o - 4), w(o - 8), w(o - 16), w(o - 32)
+                    if o == 0x20:
+                        v = (c & (a | b | d | e)) | (a & b & d & e)
+                    elif o == 0x60:
+                        v = (c & (a | b | d | e)) | (b & d & e)
+                    else:
+                        v = c | (a & b & d & e)
+                self._gravar_palavra(o - 8, v)
+                anterior = bytes(oam[o - 8:o])
+                oam[o - 16:o - 8] = anterior
+                oam[o - 32:o - 24] = anterior
+        else:
+            v = w(o - 8) | (w(o) & w(o - 4))
+            self._gravar_palavra(o - 8, v)
+            self._gravar_palavra(o, v)
 
-        a = self._palavra(atual)
-        b = self._palavra(anterior)
-        c = self._palavra(anterior + 4)
-
-        self._gravar_palavra(atual, b | (a & c))
-        self.oam[atual + 2:atual + 8] = self.oam[anterior + 2:anterior + 8]
+        oam[o:o + 8] = oam[o - 8:o]
+        if o == 0x80:
+            oam[0:8] = oam[o:o + 8]
 
     # ==================================================================
     # Acesso da CPU
