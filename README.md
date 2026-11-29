@@ -9,6 +9,11 @@ real, e a documentação explica não só o que o código faz, mas por que o con
 funcionava daquele jeito — incluindo os defeitos de fábrica, que os jogos
 aprenderam a usar e que um emulador precisa reproduzir fielmente.
 
+E é preciso: passa em **todas** as ROMs de teste aplicáveis a um DMG das quatro
+suítes de referência — Blargg (38/38), Mooneye (96/96), Mealybug Tearoom
+(24/24, pixel a pixel contra capturas de hardware real) e dmg-acid2. Detalhes
+em "Como se sabe que está certo".
+
 ```
 python main.py                    abre a janela no seletor de jogos
 python main.py --continuar        reabre o último jogo
@@ -137,7 +142,8 @@ gb/
   opcodes.py            as 512 instruções
   machine.py            o barramento: quem responde a cada endereço
   timer.py              DIV, TIMA, TMA, TAC
-  ppu.py                o vídeo
+  ppu.py                o vídeo: a linha do tempo, os modos e o desenho rápido
+  fifo.py               o modo 3 dot a dot: a fila de pixels do chip
   dma.py                a cópia automática da tabela de sprites
   apu.py                os quatro canais de som
   serial.py             o cabo link — e o terminal de depuração do console
@@ -145,7 +151,8 @@ gb/
   interrupts.py         as cinco interrupções
   cartridge.py          o cabeçalho do cartucho e os MBCs
   registradores.py      duas formas de ver os mesmos 12 bytes
-tests/                  a suíte, incluindo as ROMs de teste da Blargg
+tests/                  a suíte e os executores das ROMs de teste
+roms/                   as suítes Mooneye e Mealybug, com as imagens esperadas
 ```
 
 Uma regra atravessa a organização inteira: **`gb/` não sabe que existe uma
@@ -175,6 +182,33 @@ A precisão vem de duas regras simples:
    e serial andam de quatro em quatro ciclos, intercalados com a execução. Nada
    roda "em lote" no fim do quadro.
 
+Dentro de um M-cycle ainda há ordem, e as suítes de teste a medem. A CPU **lê**
+no último dos quatro dots e **escreve** no segundo; por isso a PPU trata uma
+escrita como tendo chegado 2 dots antes do fim do M-cycle (`FASE_ESCRITA`, em
+`ppu.py`). E a CPU confere os pedidos de interrupção **depois** de buscar o
+opcode seguinte, descartando-o se houver pedido — o que decide se um laço
+apertado conta uma volta a mais ou não (`CPU.step`).
+
+### A PPU em dois caminhos
+
+Para acertar o que acontece quando o jogo muda um registrador **no meio** de uma
+linha, é preciso imitar a fila de pixels do chip dot a dot — e, em Python,
+simular os 70 mil dots de um quadro custaria mais do que o quadro inteiro tem de
+tempo. A saída são dois caminhos com a mesma resposta:
+
+- **O motor** (`gb/fifo.py`) imita o hardware dot a dot: o buscador de tiles, as
+  duas filas, os sprites interrompendo o fundo, a janela reiniciando tudo. É a
+  fonte da verdade. Ele refaz a linha quando a CPU escreve num registrador de
+  vídeo durante o desenho, sabendo em qual dot cada escrita chegou.
+- **O atalho** (`PPU._desenhar_rapido`) desenha tile a tile, como um emulador
+  comum, e é o que roda em quase toda linha de quase todo jogo. Quanto a linha
+  dura, ele pergunta ao motor — e guarda a resposta, porque ela só depende da
+  rolagem fina, da janela e das colunas dos sprites.
+
+Como saber que os dois concordam: `tests/test_fifo.py` sorteia milhares de
+linhas com memória, sprites, rolagem, janela e paletas aleatórias, e confere
+pixel a pixel, mais a duração e o contador de linhas da janela.
+
 ---
 
 ## Os defeitos do hardware, reproduzidos de propósito
@@ -187,25 +221,40 @@ passaram a contar com eles.
 |---|---|
 | Atraso do `EI` — a chave só liga depois da instrução seguinte | `cpu.py` |
 | Bug do `HALT` — a próxima instrução executa duas vezes | `cpu.py` |
+| `EI; HALT` com pedido pendente: o retorno volta para o próprio HALT | `opcodes.py` |
+| A interrupção é conferida **depois** da busca do opcode, que é descartado | `cpu.py` |
+| Em HALT, um pedido no meio do M-cycle só acorda a CPU no seguinte | `ppu.py` |
 | Uma interrupção pode se cancelar ao empilhar sobre o IE | `cpu.py` |
 | Os 4 bits baixos do registrador F não existem e leem 0 | `cpu.py` |
 | Escrever no DIV pode **incrementar** o TIMA | `timer.py` |
 | O TIMA fica 1 M-cycle em zero antes de recarregar | `timer.py` |
 | Escrever no TIMA durante a recarga é ignorado; no TMA, muda o valor | `timer.py` |
 | STAT blocking — duas fontes ativas geram **uma** interrupção só | `ppu.py` |
-| Duração variável do modo 3, conforme rolagem, janela e sprites | `ppu.py` |
-| Limite de 10 sprites por linha | `ppu.py` |
+| Escrever no STAT liga todas as fontes por 1 dot — interrupção espúria | `ppu.py` |
+| A interrupção do modo 2 é decidida no dot 452 da linha **anterior** | `ppu.py` |
+| A primeira linha depois de ligar a tela não busca sprites e mostra modo 0 | `ppu.py` |
+| Na linha 153 o LY já lê 0 desde o primeiro dot | `ppu.py` |
+| A OAM fica livre por 2 dots no fim da busca de sprites | `ppu.py` |
+| Duração variável do modo 3, conforme rolagem, janela e sprites | `fifo.py` |
+| SCY e o seletor de tiles lidos na hora de cada byte: tiles misturados | `fifo.py` |
+| Por 1 dot após escrever no BGP, a PPU vê o OU da paleta velha com a nova | `fifo.py` |
+| Janela armada fora da linha: um pixel 0 entra quando o empurrão cai em WX | `fifo.py` |
+| A janela ligada no meio da linha dispara 1 pixel atrasada | `fifo.py` |
+| Limite de 10 sprites por linha | `fifo.py` |
 | Memória de vídeo travada conforme o modo | `ppu.py` |
-| Corrupção da tabela de sprites por `inc rr` sobre FEXX | `ppu.py` |
-| Durante a cópia de sprites a CPU perde o barramento externo | `machine.py` |
+| Corrupção da tabela de sprites por acesso a FEXX na busca de sprites, com fórmula por fileira | `ppu.py` |
+| Na cópia de sprites a CPU perde só o barramento que o DMA usa — e lê o byte em trânsito | `dma.py` |
+| A ROM de boot deixa o logotipo e o ® na memória de vídeo | `machine.py` |
+| O relógio da porta serial é um bit do contador do DIV | `serial.py` |
 | MBC1: o banco 0 vira 1, e três bancos ficam inalcançáveis | `cartridge.py` |
+| MBC1 de coletânea: a fiação dos bancos é deslocada um bit | `cartridge.py` |
 | MBC2: RAM de 512 **meio-bytes**, seletor pelo bit 8 do endereço | `cartridge.py` |
 | MBC3: relógio de tempo real, congelado para leitura | `cartridge.py` |
 | O relógio do som sai do bit 4 do DIV | `apu.py` |
 | "Extra length clocking" ao ligar a duração na metade errada do ciclo | `apu.py` |
 | Desligar o som zera os registradores — mas não a memória de onda | `apu.py` |
 | Sweep que passa de 2047 desliga o canal já no disparo | `apu.py` |
-| Corrupção da memória de onda ao disparar o canal 3 tocando | `apu.py` |
+| Corrupção da memória de onda ao redisparar o canal 3 na batida antes da busca | `apu.py` |
 | Modo "zumbi" do envelope | `apu.py` |
 | DAC bipolar: o digital 0 é a tensão **mínima**, e não silêncio | `apu.py` |
 | Capacitor de saída removendo a corrente contínua | `apu.py` |
@@ -214,7 +263,8 @@ passaram a contar com eles.
 
 ## Como se sabe que está certo
 
-**15 suítes de testes, 176 casos, 386 asserções — todas passando.**
+**16 suítes de testes unitários — todas passando.** Uma delas é o teste
+diferencial da PPU (`test_fifo.py`), que sorteia 1.500 linhas a cada execução.
 
 **ROMs de teste da Blargg: 38 de 38 aplicáveis.**
 
@@ -225,7 +275,7 @@ passaram a contar com eles.
 | `mem_timing` | **3/3** | em qual ciclo exato cada acesso acontece |
 | `mem_timing-2` | **3/3** | idem, versão mais rigorosa |
 | `halt_bug` | **1/1** | o bug do HALT em todas as combinações |
-| `oam_bug` | **8/8** | a corrupção da tabela de sprites |
+| `oam_bug` | **8/8** | a corrupção da tabela de sprites (o 7 precisa de mais tempo que o limite padrão) |
 | `dmg_sound` | **12/12** | registradores, duração, sweep, envelope, wave RAM |
 | `cgb_sound` | n/a | exige Game Boy Color |
 | `interrupt_time` | n/a | exige Game Boy Color |
@@ -244,8 +294,9 @@ interrupções, timer, PPU, DMA, serial, os três MBCs e o teste visual de
 prioridade de sprites. As 18 ROMs que ficam de fora exigem outro hardware
 (Color, Super Game Boy, Advance, Pocket ou a primeira revisão do DMG).
 
-**dmg-acid2: passa.** O teste de renderização — uma carinha que só sai certa se
-prioridade de sprites, janela, espelhamento e paletas estiverem todos corretos.
+**dmg-acid2: passa, pixel a pixel.** O teste de renderização — uma carinha que
+só sai certa se prioridade de sprites, janela, espelhamento e paletas estiverem
+todos corretos — comparado com a imagem de referência oficial.
 
 **Mealybug Tearoom: 24 de 24.** Estas comparam a tela pixel a pixel com uma
 captura de hardware real, e mudam registradores de vídeo *no meio* de uma linha:
@@ -253,15 +304,13 @@ paleta, rolagem, janela, tamanho dos sprites, seletor de tiles. Passar nelas
 exige saber em qual dot cada escrita chega e o que a fila de pixels estava
 fazendo naquele dot.
 
-A PPU tem dois caminhos com a mesma resposta. O **motor** (`gb/fifo.py`) imita
-a fila de pixels do chip dot a dot e é a fonte da verdade; ele entra em ação
-quando o jogo escreve num registrador de vídeo durante o desenho. O **atalho**
-(`PPU._desenhar_rapido`) desenha tile a tile nas linhas comuns, e pergunta ao
-motor quanto a linha dura. `tests/test_fifo.py` sorteia milhares de linhas e
-confere que os dois dão a mesma imagem.
+Quem faz isso é o motor de `gb/fifo.py` (ver "A PPU em dois caminhos"). Nove
+destes testes também dependem de algo fora da PPU: eles desenham o "®" que a
+ROM de boot deixa na memória de vídeo. Ver `Machine._vram_pos_boot`.
 
-Nove destes testes também dependem de algo fora da PPU: eles desenham o "®"
-que a ROM de boot deixa na memória de vídeo. Ver `Machine._vram_pos_boot`.
+As sete ROMs restantes da suíte só têm captura de Game Boy Color e ficam de
+fora. O mesmo vale para quase todo o **SameSuite**, que testa sobretudo o Color
+(HDMA, paletas, registradores PCM) e o Super Game Boy, e não é executado aqui.
 
 ### Rodando os testes
 
@@ -272,6 +321,7 @@ python tests/test_blargg.py               só as ROMs, distribuídas entre núcl
 python tests/test_blargg.py cpu           só um grupo
 python tests/test_mooneye.py              a suíte da Mooneye
 python tests/test_mealybug.py             comparação de imagem com hardware real
+python tests/test_fifo.py 20000           o atalho de desenho contra o motor exato
 python tests/test_timer.py                um arquivo isolado
 ```
 
@@ -355,9 +405,28 @@ As três mais instrutivas:
 - **`APU.sincronizar`** — o estado dos canais de som só é observável em três
   momentos, então o tempo é acumulado e pago neles, em vez de quatro chamadas de
   método por M-cycle. O resultado é idêntico, e não aproximado.
-- **`PPU.linha_traduzida`** — um cache que existe porque a versão anterior
+- **`linha_traduzida`**, em `ppu.py` — um cache que existe porque a versão anterior
   alocava trezentos mil objetos por segundo, e o coletor de lixo devolvia isso
   em forma de engasgos no meio do jogo.
+
+### O preço da precisão
+
+A PPU exata — a fila de pixels, os eventos no dot certo, a tabela de
+interrupções da CPU — custou velocidade, e o número foi medido em vez de
+estimado: as duas versões lado a lado na mesma máquina, sob CPython.
+
+| Jogo | Antes | Depois |
+|---|---|---|
+| Zelda | 0,81x | 0,74x |
+| Pokémon Blue | 1,24x | 1,19x |
+| Tetris | 0,85x | 0,83x |
+
+A primeira versão do motor exato rodava a 0,15x: simular cada dot em Python é
+caro demais. Três coisas trouxeram de volta quase tudo — o atalho de desenho
+com a duração em cache, a busca de sprites feita uma vez por quadro em vez de
+uma vez por linha, e os detalhes rápidos demais para valer um evento (a OAM
+livre por 2 dots) calculados só quando a CPU olha. O que sobrou é o custo de a
+linha ter seis instantes que importam em vez de três.
 
 ### Quando sobra velocidade e a imagem ainda engasga
 
@@ -424,6 +493,12 @@ padrão de `tests/test_blargg.py`, e por isso aparece lá como "sem veredito".
 
 ## Créditos
 
-As ROMs de teste em `tests/roms/` são de Shay Green (blargg) e da suíte Mooneye,
-de Joonas Javanainen. Elas são o motivo de este emulador poder afirmar qualquer
-coisa sobre a própria correção.
+As ROMs de teste são de Shay Green (blargg), da suíte Mooneye, de Joonas
+Javanainen, e da Mealybug Tearoom e da dmg-acid2, de Matt Currie. Elas são o
+motivo de este emulador poder afirmar qualquer coisa sobre a própria correção.
+
+Vários comportamentos foram portados de dois emuladores de código aberto que
+os mediram em hardware, e cada trecho cita a origem: o **DocBoy**, de
+Docheinstein (a fila de pixels, a linha do tempo da PPU, a tabela de tempos de
+interrupção e o redisparo do canal 3), e o **SameBoy**, de Lior Halphon (as
+fórmulas de corrupção da OAM por leitura).
